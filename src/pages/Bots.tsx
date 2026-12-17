@@ -1,11 +1,11 @@
 // หน้าจัดการบอท — บอทโต้ตอบด้วยเสียง (OpenAI Realtime, Google Gemini Live หรือ Xiaozhi) ที่เพิ่มลงช่องได้
 import React, { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { BotIcon, PlayIcon, PlusIcon, RefreshCwIcon, SearchCheckIcon, Trash2Icon, UploadIcon, XIcon } from 'lucide-react';
+import { PlayIcon, PlusIcon, RefreshCwIcon, SearchCheckIcon, SettingsIcon, Trash2Icon, UploadIcon, XIcon } from 'lucide-react';
 import { api, Bot, isSuper, Org } from '../lib/api';
 import { store, useStore } from '../lib/store';
 import AvatarEditor from '../components/AvatarEditor';
-import { Badge, btnGhost, btnPrimary, card, inputCls, PageHeader, timeAgo, Toggle } from '../components/ui';
+import { Avatar, Badge, btnGhost, btnPrimary, card, inputCls, PageHeader, Sheet, timeAgo, Toggle } from '../components/ui';
 
 interface OpenAiOptions { models: string[]; voices: string[]; defaultInstructions: string }
 interface GoogleOptions { models: string[]; voices: string[]; locations: string[] }
@@ -141,6 +141,8 @@ const Bots: React.FC = () => {
       setName('');
       setApiKey('');
       setSa(null);
+      setCreating(false);
+      setOpenId(r.bot.id);
       store.toast(provider === 'xiaozhi' ? 'สร้างบอทแล้ว — นำรหัส 6 หลักไปกรอกที่ xiaozhi.me' : r.bot.activated ? 'สร้างบอทแล้ว — กด “ทดสอบเสียง” แล้วเพิ่มลงช่องได้เลย' : provider === 'google' ? 'สร้างบอทแล้ว แต่ไฟล์ .json ยังใช้ไม่ได้' : 'สร้างบอทแล้ว แต่ API key ยังใช้ไม่ได้', r.bot.activated || provider === 'xiaozhi' ? 'info' : 'error');
     });
     setBusy(false);
@@ -152,54 +154,109 @@ const Bots: React.FC = () => {
     && (b.botOrgId == null || c.orgId === b.botOrgId)
     && (superUser || c.role === 'owner' || c.role === 'moderator' || (c.orgId != null && c.orgId === me?.org?.id)));
 
+  const [openId, setOpenId] = useState<number | null>(null); // บอทที่เปิดหน้าตั้งค่าอยู่
+  const [creating, setCreating] = useState(false);
+  const open = bots?.find((b) => b.id === openId) || null;
+  const save = (b: Bot) => (body: object, ok?: string) => act(() => api.patch(`/api/bots/${b.id}`, body), ok);
+  const statusBadge = (b: Bot) => (!b.enabled ? <Badge>ปิดอยู่</Badge> : b.activated ? <Badge tone="green">พร้อมใช้งาน</Badge>
+    : <Badge tone="amber">{b.provider === 'openai' ? 'API key ใช้ไม่ได้' : b.provider === 'google' ? 'ไฟล์ .json ใช้ไม่ได้' : 'รอผูกกับ Xiaozhi'}</Badge>);
+
   return (
     <div className="flex-1 min-h-0 overflow-y-auto">
-      <PageHeader title="บอทโต้ตอบ" />
-      <div className="p-4 max-w-3xl mx-auto space-y-4">
-        <div className={`${card} p-4 text-sm space-y-2`}>
-          <p className="font-semibold flex items-center gap-2"><BotIcon className="w-4 h-4" /> วิธีใช้</p>
-          <ul className="list-disc pl-5 space-y-1 text-slate-600 dark:text-slate-300">
-            <li><b>OpenAI (คุยเสียงแบบ ChatGPT)</b> — ใส่ API key จาก <a href="https://platform.openai.com/api-keys" target="_blank" rel="noreferrer" className="text-emerald-600 underline">platform.openai.com</a> (คิดเงินตามการใช้งาน แยกจากค่าสมาชิก ChatGPT) แล้วตั้งบุคลิกของบอทได้ที่นี่</li>
-            <li><b>Google Gemini (เสียงไทยธรรมชาติ)</b> — อัปโหลดไฟล์ <b>service account .json</b> จาก Google Cloud (โปรเจกต์ต้องเปิด Vertex AI API และ service account ต้องมี role “Vertex AI User”) คิดเงินที่บัญชี Google Cloud ตามการใช้งาน</li>
+      <PageHeader title="บอทโต้ตอบ">
+        <button className={btnPrimary} onClick={() => setCreating(true)}><PlusIcon className="w-4 h-4" /> สร้างบอท</button>
+      </PageHeader>
+      <div className="p-4 max-w-5xl mx-auto space-y-4">
+        <details className={`${card} px-4 py-3 text-sm`}>
+          <summary className="font-semibold cursor-pointer select-none">วิธีใช้และชนิดของบอท</summary>
+          <ul className="list-disc pl-5 space-y-1 mt-2 text-slate-600 dark:text-slate-300">
+            <li><b>OpenAI (คุยเสียงแบบ ChatGPT)</b> — ใส่ API key จาก <a href="https://platform.openai.com/api-keys" target="_blank" rel="noreferrer" className="text-emerald-600 underline">platform.openai.com</a> (คิดเงินตามการใช้งาน แยกจากค่าสมาชิก ChatGPT)</li>
+            <li><b>Google Gemini (เสียงไทยธรรมชาติ)</b> — อัปโหลดไฟล์ <b>service account .json</b> จาก Google Cloud (โปรเจกต์ต้องเปิด Vertex AI API และ service account ต้องมี role “Vertex AI User”)</li>
             <li><b>Xiaozhi</b> — ระบบออกรหัส 6 หลัก นำไปกรอกที่ <a href="https://xiaozhi.me/console/agents" target="_blank" rel="noreferrer" className="text-emerald-600 underline">xiaozhi.me</a> (Add Device) เพื่อผูกกับ agent</li>
-            <li>เมื่อสถานะขึ้น “พร้อมใช้งาน” ให้เพิ่มบอทลงช่อง — บอทจะฟังทุกครั้งที่มีคนกดพูดในช่อง แล้วตอบกลับเป็นเสียง</li>
+            <li>เมื่อสถานะขึ้น “พร้อมใช้งาน” ให้เพิ่มบอทลงช่อง — บอทจะฟังทุกครั้งที่มีคนกดพูดในช่อง แล้วตอบกลับเป็นเสียง กดพูดแทรกได้ทันที</li>
+            <li>เสียงที่พูดในช่องที่มีบอทจะถูกส่งไปประมวลผลที่ผู้ให้บริการของบอท (OpenAI, Google หรือ Xiaozhi)</li>
           </ul>
-          <p className="text-xs text-slate-500">ระหว่างบอทพูด กดพูดแทรกได้ทันที · เสียงที่พูดในช่องที่มีบอทจะถูกส่งไปประมวลผลที่ผู้ให้บริการของบอท (OpenAI หรือ Xiaozhi)</p>
-        </div>
+        </details>
 
-        <form onSubmit={create} className={`${card} p-4 space-y-2`}>
-          <div className="flex flex-wrap gap-2">
-            <select value={provider} onChange={(e) => { setProvider(e.target.value as Bot['provider']); setModel(''); setVoice(''); }} className={`${inputCls} w-auto`} aria-label="ชนิดบอท">
-              <option value="openai">OpenAI (แบบ ChatGPT)</option>
-              <option value="google">Google Gemini (เสียงไทย)</option>
-              <option value="xiaozhi">Xiaozhi</option>
-            </select>
-            <input value={name} onChange={(e) => setName(e.target.value)} maxLength={40} placeholder="ชื่อบอท เช่น Javis" className={`${inputCls} flex-1 min-w-[10rem]`} aria-label="ชื่อบอท" />
-            {superUser && (
-              <select value={orgId} onChange={(e) => setOrgId(e.target.value)} className={`${inputCls} w-auto`} aria-label="ขอบเขตของบอท">
-                <option value="">ส่วนกลาง (ใช้ได้ทุกช่อง)</option>
-                {orgs.map((o) => <option key={o.id} value={o.id}>องค์กร {o.name}</option>)}
-              </select>
-            )}
-          </div>
-          {provider === 'openai' && (
-            <div className="flex flex-wrap gap-2">
-              <input type="password" autoComplete="off" value={apiKey} onChange={(e) => { setApiKey(e.target.value); setKeyModels(null); }} placeholder="OpenAI API key (sk-...)" className={`${inputCls} flex-1 min-w-[14rem] font-mono`} aria-label="OpenAI API key" />
-              <button type="button" className={btnGhost} disabled={checking || !apiKey.trim()} onClick={checkKey}>
-                <SearchCheckIcon className="w-4 h-4" /> {checking ? 'กำลังตรวจ...' : 'ตรวจ key / รุ่นที่ใช้ได้'}
+        {bots === null && <p className="text-center text-slate-400 text-sm">กำลังโหลด...</p>}
+        {bots?.length === 0 && <p className="text-center text-slate-400 text-sm py-6">ยังไม่มีบอท — กด “สร้างบอท” ด้านบน</p>}
+
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          {bots?.map((b) => (
+            <div key={b.id} className={`${card} p-3 flex flex-col gap-2`}>
+              <button className="flex items-center gap-3 text-left min-w-0" onClick={() => setOpenId(b.id)} aria-label={`ตั้งค่า ${b.displayName}`}>
+                <Avatar name={b.displayName} userId={b.id} src={b.avatar} size="lg" />
+                <span className="min-w-0 flex-1">
+                  <span className="block font-semibold truncate">{b.displayName}</span>
+                  <span className="block text-xs text-slate-500 truncate">
+                    {b.provider === 'xiaozhi' ? 'agent ใน xiaozhi.me' : `${b.model || '—'} · เสียง ${b.voice || '—'}`}
+                  </span>
+                </span>
               </button>
-              <select value={model} onChange={(e) => setModel(e.target.value)} className={`${inputCls} w-auto`} aria-label="รุ่น">
-                {(keyModels?.models.length ? keyModels.models : openai.models).map((m) => <option key={m} value={m}>{m}{MODEL_HINT[m] ? ` — ${MODEL_HINT[m]}` : ''}</option>)}
-              </select>
-              <select value={voice} onChange={(e) => setVoice(e.target.value)} className={`${inputCls} w-auto`} aria-label="เสียง">
-                {openai.voices.map((v) => <option key={v} value={v}>เสียง {v}</option>)}
-              </select>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Badge tone="sky">{PROVIDER_LABEL[b.provider]}</Badge>
+                {statusBadge(b)}
+                {b.busy && <Badge tone="sky">กำลังสนทนา</Badge>}
+                <Badge>{b.channels.length} ช่อง</Badge>
+              </div>
+              {b.provider === 'xiaozhi' && !b.activated && b.activationCode && (
+                <p className="text-xs text-amber-700 dark:text-amber-300">รหัสผูก <span className="font-mono font-bold text-base tracking-widest">{b.activationCode}</span></p>
+              )}
+              {b.lastError && <p className="text-xs text-red-600 line-clamp-2">{b.lastError}</p>}
+              <div className="flex items-center gap-2 mt-auto pt-1">
+                <button className={`${btnGhost} flex-1 !px-3`} onClick={() => setOpenId(b.id)}><SettingsIcon className="w-4 h-4" /> ตั้งค่า</button>
+                <label className="flex items-center gap-1.5 text-xs text-slate-500 cursor-pointer">
+                  <input type="checkbox" className="w-4 h-4 accent-emerald-600" checked={b.enabled} onChange={(e) => save(b)({ enabled: e.target.checked })} /> เปิดใช้
+                </label>
+              </div>
             </div>
-          )}
-          {provider === 'google' && (
-            <>
-              <div className="flex flex-wrap items-center gap-2">
-                <label className={`${btnGhost} cursor-pointer`}>
+          ))}
+        </div>
+      </div>
+
+      {creating && (
+        <Sheet title="สร้างบอท" onClose={() => setCreating(false)} wide>
+          <form onSubmit={async (e) => { await create(e); }} className="space-y-3">
+            <div className="grid gap-2 sm:grid-cols-2">
+              <select value={provider} onChange={(e) => { setProvider(e.target.value as Bot['provider']); setModel(''); setVoice(''); }} className={inputCls} aria-label="ชนิดบอท">
+                <option value="openai">OpenAI (แบบ ChatGPT)</option>
+                <option value="google">Google Gemini (เสียงไทย)</option>
+                <option value="xiaozhi">Xiaozhi</option>
+              </select>
+              <input value={name} onChange={(e) => setName(e.target.value)} maxLength={40} placeholder="ชื่อบอท เช่น Javis" className={inputCls} aria-label="ชื่อบอท" />
+              {superUser && (
+                <select value={orgId} onChange={(e) => setOrgId(e.target.value)} className={`${inputCls} sm:col-span-2`} aria-label="ขอบเขตของบอท">
+                  <option value="">ส่วนกลาง (ใช้ได้ทุกช่อง)</option>
+                  {orgs.map((o) => <option key={o.id} value={o.id}>องค์กร {o.name}</option>)}
+                </select>
+              )}
+            </div>
+            {provider === 'openai' && (
+              <>
+                <div className="flex flex-wrap gap-2">
+                  <input type="password" autoComplete="off" value={apiKey} onChange={(e) => { setApiKey(e.target.value); setKeyModels(null); }} placeholder="OpenAI API key (sk-...)" className={`${inputCls} flex-1 min-w-[14rem] font-mono`} aria-label="OpenAI API key" />
+                  <button type="button" className={btnGhost} disabled={checking || !apiKey.trim()} onClick={checkKey}>
+                    <SearchCheckIcon className="w-4 h-4" /> {checking ? 'กำลังตรวจ...' : 'ตรวจ key / รุ่นที่ใช้ได้'}
+                  </button>
+                </div>
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <select value={model} onChange={(e) => setModel(e.target.value)} className={inputCls} aria-label="รุ่น">
+                    {(keyModels?.models.length ? keyModels.models : openai.models).map((m) => <option key={m} value={m}>{m}{MODEL_HINT[m] ? ` — ${MODEL_HINT[m]}` : ''}</option>)}
+                  </select>
+                  <select value={voice} onChange={(e) => setVoice(e.target.value)} className={inputCls} aria-label="เสียง">
+                    {openai.voices.map((v) => <option key={v} value={v}>เสียง {v}</option>)}
+                  </select>
+                </div>
+                <p className="text-xs text-slate-500">
+                  {keyModels
+                    ? keyModels.models.length ? `✓ key นี้ใช้ได้กับ: ${keyModels.models.join(', ')}` : 'key นี้ไม่มีรุ่นเสียง (realtime) ให้ใช้ — ตรวจสิทธิ์/ยอดเงินในบัญชี OpenAI'
+                    : 'กด “ตรวจ key / รุ่นที่ใช้ได้” เพื่อดูว่า key นี้ใช้รุ่นไหนได้บ้างก่อนสร้าง'}
+                </p>
+              </>
+            )}
+            {provider === 'google' && (
+              <>
+                <label className={`${btnGhost} cursor-pointer w-full`}>
                   <UploadIcon className="w-4 h-4" /> {sa ? 'เปลี่ยนไฟล์ .json' : 'เลือกไฟล์ service account .json'}
                   <input
                     type="file"
@@ -212,139 +269,145 @@ const Bots: React.FC = () => {
                     }}
                   />
                 </label>
-                <select value={location} onChange={(e) => setLocation(e.target.value)} className={`${inputCls} w-auto`} aria-label="location">
-                  {google.locations.map((l) => <option key={l} value={l}>{l}</option>)}
-                </select>
-                <select value={model} onChange={(e) => setModel(e.target.value)} className={`${inputCls} w-auto`} aria-label="รุ่น">
-                  {google.models.map((m) => <option key={m} value={m}>{m}</option>)}
-                </select>
-                <select value={voice} onChange={(e) => setVoice(e.target.value)} className={`${inputCls} w-auto`} aria-label="เสียง">
-                  {google.voices.map((v) => <option key={v} value={v}>เสียง {v}</option>)}
-                </select>
-              </div>
-              <p className="text-xs text-slate-500">{sa ? `✓ โปรเจกต์ ${sa.project} · ${sa.email}` : 'ไฟล์ .json ถูกเก็บในระบบและไม่แสดงกลับออกมาอีก — สร้างบอทแล้วกด “ทดสอบเสียง” เพื่อเช็คสิทธิ์และฟังเสียงไทย'}</p>
-            </>
-          )}
-          {provider === 'openai' && (
-            <p className="text-xs text-slate-500">
-              {keyModels
-                ? keyModels.models.length ? `✓ key นี้ใช้ได้กับ: ${keyModels.models.join(', ')}` : 'key นี้ไม่มีรุ่นเสียง (realtime) ให้ใช้ — ตรวจสิทธิ์/ยอดเงินในบัญชี OpenAI'
-                : 'กด “ตรวจ key / รุ่นที่ใช้ได้” เพื่อดูว่า key นี้ใช้รุ่นไหนได้บ้างก่อนสร้าง'}
-            </p>
-          )}
-          <button className={btnPrimary} disabled={busy || !name.trim() || (provider === 'openai' && !apiKey.trim()) || (provider === 'google' && !sa)}><PlusIcon className="w-4 h-4" /> {busy ? 'กำลังสร้าง...' : 'สร้างบอท'}</button>
-        </form>
+                <div className="grid gap-2 sm:grid-cols-3">
+                  <select value={location} onChange={(e) => setLocation(e.target.value)} className={inputCls} aria-label="location">
+                    {google.locations.map((l) => <option key={l} value={l}>{l}</option>)}
+                  </select>
+                  <select value={model} onChange={(e) => setModel(e.target.value)} className={inputCls} aria-label="รุ่น">
+                    {google.models.map((m) => <option key={m} value={m}>{m}</option>)}
+                  </select>
+                  <select value={voice} onChange={(e) => setVoice(e.target.value)} className={inputCls} aria-label="เสียง">
+                    {google.voices.map((v) => <option key={v} value={v}>เสียง {v}</option>)}
+                  </select>
+                </div>
+                <p className="text-xs text-slate-500">{sa ? `✓ โปรเจกต์ ${sa.project} · ${sa.email}` : 'ไฟล์ .json ถูกเก็บในระบบและไม่แสดงกลับออกมาอีก'} — สร้างแล้วเปิด “ตั้งค่า” เพื่อตรวจรุ่นทั้งหมดที่โปรเจกต์ใช้ได้</p>
+              </>
+            )}
+            <button className={`${btnPrimary} w-full`} disabled={busy || !name.trim() || (provider === 'openai' && !apiKey.trim()) || (provider === 'google' && !sa)}><PlusIcon className="w-4 h-4" /> {busy ? 'กำลังสร้าง...' : 'สร้างบอท'}</button>
+          </form>
+        </Sheet>
+      )}
 
-        {bots === null && <p className="text-center text-slate-400 text-sm">กำลังโหลด...</p>}
-        {bots?.length === 0 && <p className="text-center text-slate-400 text-sm py-6">ยังไม่มีบอท</p>}
-
-        {bots?.map((b) => {
-          const options = addable(b);
-          return (
-            <div key={b.id} className={`${card} p-4 space-y-3`}>
+      {open && (
+        <Sheet title={`ตั้งค่า ${open.displayName}`} onClose={() => setOpenId(null)} wide>
+          <div className="space-y-3">
+            <Section title="ตัวตน">
               <div className="flex items-start gap-3">
                 <AvatarEditor
-                  name={b.displayName}
-                  userId={b.id}
-                  src={b.avatar}
+                  name={open.displayName}
+                  userId={open.id}
+                  src={open.avatar}
                   title="รูปบอท"
-                  onSave={async (blob) => { await api.upload(`/api/bots/${b.id}/avatar`, blob); load(); }}
-                  onRemove={async () => { await api.del(`/api/bots/${b.id}/avatar`); load(); }}
+                  onSave={async (blob) => { await api.upload(`/api/bots/${open.id}/avatar`, blob); load(); }}
+                  onRemove={async () => { await api.del(`/api/bots/${open.id}/avatar`); load(); }}
                 />
-                <div className="flex-1 min-w-0 space-y-1">
+                <div className="flex-1 min-w-0 space-y-1.5">
                   <input
-                    defaultValue={b.displayName}
-                    key={b.displayName}
+                    defaultValue={open.displayName}
+                    key={open.displayName}
                     maxLength={40}
                     aria-label="ชื่อบอท"
-                    onBlur={(e) => e.target.value.trim() && e.target.value.trim() !== b.displayName && act(() => api.patch(`/api/bots/${b.id}`, { name: e.target.value }), 'เปลี่ยนชื่อแล้ว')}
-                    className="w-full bg-transparent font-semibold text-lg focus:outline-none focus:ring-2 focus:ring-emerald-500 rounded px-1 -mx-1"
+                    onBlur={(e) => e.target.value.trim() && e.target.value.trim() !== open.displayName && save(open)({ name: e.target.value }, 'เปลี่ยนชื่อแล้ว')}
+                    className={`${inputCls} font-semibold`}
                   />
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <Badge tone="sky">{PROVIDER_LABEL[b.provider]}</Badge>
-                    {!b.enabled ? <Badge>ปิดอยู่</Badge> : b.activated ? <Badge tone="green">พร้อมใช้งาน</Badge> : <Badge tone="amber">{b.provider === 'openai' ? 'API key ใช้ไม่ได้' : b.provider === 'google' ? 'ไฟล์ .json ใช้ไม่ได้' : 'รอผูกกับ Xiaozhi'}</Badge>}
-                    {b.busy && <Badge tone="sky">กำลังสนทนา</Badge>}
-                    <Badge>{b.botOrgId ? `องค์กร ${b.botOrgName}` : 'ส่วนกลาง'}</Badge>
-                    {b.lastActive && <span className="text-xs text-slate-500">ตอบล่าสุด {timeAgo(b.lastActive)}</span>}
+                    <Badge tone="sky">{PROVIDER_LABEL[open.provider]}</Badge>
+                    {statusBadge(open)}
+                    <Badge>{open.botOrgId ? `องค์กร ${open.botOrgName}` : 'ส่วนกลาง'}</Badge>
+                    {open.lastActive && <span className="text-xs text-slate-500">ตอบล่าสุด {timeAgo(open.lastActive)}</span>}
                   </div>
                 </div>
-                <button
-                  onClick={() => confirm(`ลบบอท "${b.displayName}"? บอทจะออกจากทุกช่อง`) && act(() => api.del(`/api/bots/${b.id}`), 'ลบบอทแล้ว')}
-                  className="p-2 text-slate-400 hover:text-red-600"
-                  aria-label="ลบบอท"
-                >
-                  <Trash2Icon className="w-4 h-4" />
-                </button>
               </div>
+              {open.lastError && <p className="text-xs text-red-600">{open.lastError}</p>}
+            </Section>
 
-              {b.provider === 'openai' && <OpenAiSettings bot={b} options={openai} onSave={(body, ok) => act(() => api.patch(`/api/bots/${b.id}`, body), ok)} />}
-              {b.provider === 'google' && <GoogleSettings bot={b} options={google} placeholder={openai.defaultInstructions} onSave={(body, ok) => act(() => api.patch(`/api/bots/${b.id}`, body), ok)} />}
-              {b.provider === 'xiaozhi' && !b.activated && (
-                <div className="rounded-xl border border-amber-300 bg-amber-50 dark:bg-amber-500/10 p-3 flex flex-wrap items-center gap-3">
+            {open.provider === 'openai' && <OpenAiSettings bot={open} options={openai} onSave={save(open)} />}
+            {open.provider === 'google' && <GoogleSettings bot={open} options={google} placeholder={openai.defaultInstructions} onSave={save(open)} />}
+            {open.provider === 'xiaozhi' && !open.activated && (
+              <Section title="ผูกกับ Xiaozhi">
+                <div className="flex flex-wrap items-center gap-3">
                   <div className="flex-1 min-w-[12rem]">
                     <p className="text-xs text-amber-800 dark:text-amber-300">รหัสเปิดใช้งาน — กรอกที่ xiaozhi.me (Add Device)</p>
-                    <p className="text-3xl font-mono font-bold tracking-[0.3em] tabular-nums">{b.activationCode || '——————'}</p>
+                    <p className="text-3xl font-mono font-bold tracking-[0.3em] tabular-nums">{open.activationCode || '——————'}</p>
                   </div>
                   <button
                     className={btnGhost}
-                    onClick={() => api.post<{ bot: Bot }>(`/api/bots/${b.id}/check`).then((r) => { patchBot(r.bot); store.toast(r.bot.activated ? 'ผูกกับ Xiaozhi แล้ว' : 'ยังไม่ได้กรอกรหัสใน xiaozhi.me'); }).catch((e) => store.toast(e.message, 'error'))}
+                    onClick={() => api.post<{ bot: Bot }>(`/api/bots/${open.id}/check`).then((r) => { patchBot(r.bot); store.toast(r.bot.activated ? 'ผูกกับ Xiaozhi แล้ว' : 'ยังไม่ได้กรอกรหัสใน xiaozhi.me'); }).catch((e) => store.toast(e.message, 'error'))}
                   >
                     <RefreshCwIcon className="w-4 h-4" /> ตรวจสอบ
                   </button>
                 </div>
+              </Section>
+            )}
+
+            {open.activated && open.enabled && <Section title="ทดสอบเสียง"><TestVoice key={`${open.id}-${open.model}-${open.voice}-${open.location}`} bot={open} /></Section>}
+
+            <Section title="การทำงาน">
+              <div className="divide-y dark:divide-slate-800 -my-1">
+                <Toggle label="เปิดใช้งาน" hint="ปิดแล้วบอทจะไม่ฟังและไม่ตอบในทุกช่อง" checked={open.enabled} onChange={(v) => save(open)({ enabled: v })} />
+                <Toggle label="ตอบข้อความพิมพ์ด้วย" hint="ข้อความที่พิมพ์ในช่องก็ส่งให้บอทตอบ (ตอบกลับเป็นเสียง)" checked={open.replyText} onChange={(v) => save(open)({ replyText: v })} />
+              </div>
+            </Section>
+
+            <Section title={`อยู่ในช่อง (${open.channels.length})`}>
+              <div className="flex flex-wrap gap-1.5">
+                {open.channels.map((c) => (
+                  <span key={c.id} className="inline-flex items-center gap-1 rounded-full bg-slate-100 dark:bg-slate-800 pl-3 pr-1 py-1 text-sm">
+                    <Link to={`/c/${c.id}`} className="hover:underline">{c.name}</Link>
+                    <button onClick={() => act(() => api.del(`/api/channels/${c.id}/members/${open.id}`), 'นำบอทออกจากช่องแล้ว')} className="p-0.5 rounded-full text-slate-400 hover:text-red-600" aria-label={`นำออกจาก ${c.name}`}>
+                      <XIcon className="w-3.5 h-3.5" />
+                    </button>
+                  </span>
+                ))}
+                {open.channels.length === 0 && <span className="text-sm text-slate-400">ยังไม่ได้เพิ่มลงช่องใด</span>}
+              </div>
+              {addable(open).length > 0 && (
+                <select
+                  value=""
+                  onChange={(e) => e.target.value && act(() => api.post(`/api/channels/${e.target.value}/members`, { userId: open.id }), 'เพิ่มบอทลงช่องแล้ว')}
+                  className={inputCls}
+                  aria-label="เพิ่มลงช่อง"
+                >
+                  <option value="">+ เพิ่มลงช่อง...</option>
+                  {addable(open).map((c) => <option key={c.id} value={c.id}>{c.orgName ? `${c.name} (${c.orgName})` : c.name}</option>)}
+                </select>
               )}
-              {b.activated && b.enabled && <TestVoice bot={b} />}
-              {b.lastError && <p className="text-xs text-red-600">{b.lastError}</p>}
+            </Section>
 
-              <div className="divide-y dark:divide-slate-800 border-y dark:border-slate-800">
-                <Toggle label="เปิดใช้งาน" hint="ปิดแล้วบอทจะไม่ฟังและไม่ตอบในทุกช่อง" checked={b.enabled} onChange={(v) => act(() => api.patch(`/api/bots/${b.id}`, { enabled: v }))} />
-                <Toggle label="ตอบข้อความพิมพ์ด้วย" hint="นอกจากเสียงพูด ข้อความที่พิมพ์ในช่องก็ส่งให้บอทตอบ (ตอบกลับเป็นเสียง)" checked={b.replyText} onChange={(v) => act(() => api.patch(`/api/bots/${b.id}`, { replyText: v }))} />
-              </div>
-
-              <div className="space-y-2">
-                <p className="text-sm font-semibold">อยู่ในช่อง ({b.channels.length})</p>
-                <div className="flex flex-wrap gap-1.5">
-                  {b.channels.map((c) => (
-                    <span key={c.id} className="inline-flex items-center gap-1 rounded-full bg-slate-100 dark:bg-slate-800 pl-3 pr-1 py-1 text-sm">
-                      <Link to={`/c/${c.id}`} className="hover:underline">{c.name}</Link>
-                      <button onClick={() => act(() => api.del(`/api/channels/${c.id}/members/${b.id}`), 'นำบอทออกจากช่องแล้ว')} className="p-0.5 rounded-full text-slate-400 hover:text-red-600" aria-label={`นำออกจาก ${c.name}`}>
-                        <XIcon className="w-3.5 h-3.5" />
-                      </button>
-                    </span>
-                  ))}
-                  {b.channels.length === 0 && <span className="text-sm text-slate-400">ยังไม่ได้เพิ่มลงช่องใด</span>}
-                </div>
-                {options.length > 0 && (
-                  <select
-                    value=""
-                    onChange={(e) => e.target.value && act(() => api.post(`/api/channels/${e.target.value}/members`, { userId: b.id }), 'เพิ่มบอทลงช่องแล้ว')}
-                    className={`${inputCls} sm:w-auto`}
-                    aria-label="เพิ่มลงช่อง"
-                  >
-                    <option value="">+ เพิ่มลงช่อง...</option>
-                    {options.map((c) => <option key={c.id} value={c.id}>{c.orgName ? `${c.name} (${c.orgName})` : c.name}</option>)}
-                  </select>
-                )}
-              </div>
-
-              {b.provider === 'xiaozhi' && b.activated && (
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              {open.provider === 'xiaozhi' && open.activated ? (
                 <button
-                  onClick={() => confirm('ออกรหัสใหม่เพื่อผูกกับ agent ตัวอื่น? ต้องกรอกรหัสใน xiaozhi.me อีกครั้ง (อุปกรณ์เดิมใน xiaozhi.me ลบทิ้งได้)') && act(() => api.post(`/api/bots/${b.id}/reset`), 'ออกรหัสใหม่แล้ว')}
+                  onClick={() => confirm('ออกรหัสใหม่เพื่อผูกกับ agent ตัวอื่น? ต้องกรอกรหัสใน xiaozhi.me อีกครั้ง (อุปกรณ์เดิมใน xiaozhi.me ลบทิ้งได้)') && act(() => api.post(`/api/bots/${open.id}/reset`), 'ออกรหัสใหม่แล้ว')}
                   className="text-xs text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 underline"
                 >
                   เปลี่ยน agent (ออกรหัสผูกใหม่)
                 </button>
-              )}
+              ) : <span />}
+              <button
+                className="inline-flex items-center gap-1.5 text-sm text-red-600 hover:underline"
+                onClick={() => confirm(`ลบบอท "${open.displayName}"? บอทจะออกจากทุกช่อง`) && (setOpenId(null), act(() => api.del(`/api/bots/${open.id}`), 'ลบบอทแล้ว'))}
+              >
+                <Trash2Icon className="w-4 h-4" /> ลบบอทนี้
+              </button>
             </div>
-          );
-        })}
-      </div>
+          </div>
+        </Sheet>
+      )}
     </div>
   );
 };
 
+// การ์ดย่อยในหน้าตั้งค่า
+const Section: React.FC<{ title: string; children: React.ReactNode }> = ({ title, children }) => (
+  <section className="rounded-xl border border-slate-200 dark:border-slate-800 p-3 space-y-2">
+    <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">{title}</h3>
+    {children}
+  </section>
+);
+
+
 // ค่าตั้งของบอท OpenAI: บุคลิก (คำสั่ง), รุ่น, เสียง, เปลี่ยน API key
-const OpenAiSettings: React.FC<{ bot: Bot; options: OpenAiOptions; onSave: (body: object, ok: string) => void }> = ({ bot, options, onSave }) => {
+const OpenAiSettings: React.FC<{ bot: Bot; options: OpenAiOptions; onSave: (body: object, ok?: string) => void }> = ({ bot, options, onSave }) => {
   const [instructions, setInstructions] = useState(bot.instructions);
   const [key, setKey] = useState('');
   const [usable, setUsable] = useState<string[] | null>(null); // รุ่นที่ key ของบอทนี้ใช้ได้ (null = ยังไม่ทราบ)
@@ -357,65 +420,129 @@ const OpenAiSettings: React.FC<{ bot: Bot; options: OpenAiOptions; onSave: (body
   const models = bot.model && !base.includes(bot.model) ? [bot.model, ...base] : base;
   const modelBlocked = !!usable?.length && !!bot.model && !usable.includes(bot.model);
   return (
-    <div className="space-y-2">
-      <div className="flex flex-wrap gap-2">
-        <select value={bot.model || ''} onChange={(e) => onSave({ model: e.target.value }, 'เปลี่ยนรุ่นแล้ว')} className={`${inputCls} w-auto`} aria-label="รุ่น">
+    <>
+      <Section title="รุ่นและเสียง">
+      <div className="grid gap-2 sm:grid-cols-2">
+        <select value={bot.model || ''} onChange={(e) => onSave({ model: e.target.value }, 'เปลี่ยนรุ่นแล้ว')} className={inputCls} aria-label="รุ่น">
           {models.map((m) => <option key={m} value={m}>{m}{usable?.length && !usable.includes(m) ? ' — key นี้ใช้ไม่ได้' : MODEL_HINT[m] ? ` — ${MODEL_HINT[m]}` : ''}</option>)}
         </select>
-        <select value={bot.voice || ''} onChange={(e) => onSave({ voice: e.target.value }, 'เปลี่ยนเสียงแล้ว')} className={`${inputCls} w-auto`} aria-label="เสียง">
+        <select value={bot.voice || ''} onChange={(e) => onSave({ voice: e.target.value }, 'เปลี่ยนเสียงแล้ว')} className={inputCls} aria-label="เสียง">
           {options.voices.map((v) => <option key={v} value={v}>เสียง {v}</option>)}
         </select>
       </div>
       {modelBlocked && <p className="text-xs text-red-600">key นี้ใช้รุ่น {bot.model} ไม่ได้ — เลือกรุ่นอื่นจากรายการ ({usable!.join(', ')})</p>}
       {usable?.length ? <p className="text-xs text-slate-500">รุ่นที่ key นี้ใช้ได้: {usable.join(', ')}</p> : null}
+      </Section>
+      <Section title="บุคลิกและคำสั่ง">
       <textarea
         value={instructions}
         onChange={(e) => setInstructions(e.target.value)}
         maxLength={4000}
-        rows={4}
-        placeholder={`บุคลิก/คำสั่งของบอท (เว้นว่าง = ค่าเริ่มต้น)\n${options.defaultInstructions}`}
+        rows={6}
+        placeholder={`เว้นว่าง = ค่าเริ่มต้น\n${options.defaultInstructions}`}
         className={inputCls}
         aria-label="บุคลิกและคำสั่งของบอท"
       />
-      <div className="flex flex-wrap gap-2">
         <button className={btnGhost} disabled={instructions === bot.instructions} onClick={() => onSave({ instructions }, 'บันทึกบุคลิกแล้ว — มีผลกับบทสนทนาถัดไป')}>บันทึกบุคลิก</button>
+      </Section>
+      <Section title="API key">
+      <div className="flex flex-wrap gap-2">
         <input type="password" autoComplete="off" value={key} onChange={(e) => setKey(e.target.value)} placeholder={bot.hasKey ? 'เปลี่ยน API key (sk-...)' : 'ใส่ API key (sk-...)'} className={`${inputCls} flex-1 min-w-[12rem] font-mono`} aria-label="API key ใหม่" />
         <button className={btnGhost} disabled={!key.trim()} onClick={() => { onSave({ apiKey: key }, 'บันทึก API key แล้ว'); setKey(''); }}>บันทึก key</button>
       </div>
-    </div>
+      </Section>
+    </>
   );
 };
 
-// ค่าตั้งของบอท Google Gemini: location, รุ่น, เสียง, บุคลิก, เปลี่ยนไฟล์ .json
-const GoogleSettings: React.FC<{ bot: Bot; options: GoogleOptions; placeholder: string; onSave: (body: object, ok: string) => void }> = ({ bot, options, placeholder, onSave }) => {
+
+interface GoogleScan { usable: { model: string; location: string }[]; models: string[]; locations: string[]; catalog: string[]; tried: number; failed: { model: string; location: string; error: string }[] }
+
+// ค่าตั้งของบอท Google Gemini: รุ่น × location (ตรวจกับ Google ได้ว่าคู่ไหนใช้ได้จริง), เสียง, บุคลิก, เปลี่ยนไฟล์ .json
+const GoogleSettings: React.FC<{ bot: Bot; options: GoogleOptions; placeholder: string; onSave: (body: object, ok?: string) => void }> = ({ bot, options, placeholder, onSave }) => {
   const [instructions, setInstructions] = useState(bot.instructions);
+  const [scan, setScan] = useState<GoogleScan | null>(null);
+  const [scanning, setScanning] = useState(false);
+  const [scanError, setScanError] = useState<string | null>(null);
   useEffect(() => setInstructions(bot.instructions), [bot.instructions]);
   const withCurrent = (list: string[], cur: string | null) => (cur && !list.includes(cur) ? [cur, ...list] : list);
+  const models = withCurrent([...new Set([...(scan?.models || []), ...options.models])], bot.model);
+  const okHere = (m: string) => scan?.usable.some((u) => u.model === m && u.location === bot.location);
+  const runScan = async () => {
+    setScanning(true);
+    setScanError(null);
+    try {
+      setScan(await api.post<GoogleScan>(`/api/bots/${bot.id}/google-models`));
+    } catch (e: any) {
+      setScanError(e.message);
+    }
+    setScanning(false);
+  };
+  const pickModel = (v: string) => {
+    if (v !== '__custom') return onSave({ model: v }, 'เปลี่ยนรุ่นแล้ว');
+    const id = window.prompt('ชื่อรุ่น (model ID) จาก Google Cloud เช่น gemini-3.8-live', bot.model || '');
+    if (id && id.trim()) onSave({ model: id.trim() }, 'เปลี่ยนรุ่นแล้ว — กดทดสอบเสียงเพื่อเช็คว่าใช้ได้');
+  };
+  const firstError = scan?.failed.find((f) => !/^(1008|1007|HTTP 404)/.test(f.error))?.error || scan?.failed[0]?.error;
   return (
-    <div className="space-y-2">
-      <p className="text-xs text-slate-500">โปรเจกต์ {bot.project || '—'} · {bot.clientEmail || '—'}</p>
-      <div className="flex flex-wrap gap-2">
-        <select value={bot.location || ''} onChange={(e) => onSave({ location: e.target.value }, 'เปลี่ยน location แล้ว')} className={`${inputCls} w-auto`} aria-label="location">
-          {withCurrent(options.locations, bot.location).map((l) => <option key={l} value={l}>{l}</option>)}
-        </select>
-        <select value={bot.model || ''} onChange={(e) => onSave({ model: e.target.value }, 'เปลี่ยนรุ่นแล้ว')} className={`${inputCls} w-auto`} aria-label="รุ่น">
-          {withCurrent(options.models, bot.model).map((m) => <option key={m} value={m}>{m}</option>)}
-        </select>
-        <select value={bot.voice || ''} onChange={(e) => onSave({ voice: e.target.value }, 'เปลี่ยนเสียงแล้ว — กดทดสอบเสียงเพื่อฟัง')} className={`${inputCls} w-auto`} aria-label="เสียง">
-          {options.voices.map((v) => <option key={v} value={v}>เสียง {v}</option>)}
-        </select>
-      </div>
-      <textarea
-        value={instructions}
-        onChange={(e) => setInstructions(e.target.value)}
-        maxLength={4000}
-        rows={4}
-        placeholder={`บุคลิก/คำสั่งของบอท (เว้นว่าง = ค่าเริ่มต้น)\n${placeholder}`}
-        className={inputCls}
-        aria-label="บุคลิกและคำสั่งของบอท"
-      />
-      <div className="flex flex-wrap gap-2">
+    <>
+      <Section title="รุ่นและเสียง">
+        <div className="grid gap-2 sm:grid-cols-3">
+          <select value={bot.model || ''} onChange={(e) => pickModel(e.target.value)} className={inputCls} aria-label="รุ่น">
+            {models.map((m) => <option key={m} value={m}>{m}{scan ? (okHere(m) ? ' ✓' : ' ✗') : ''}</option>)}
+            <option value="__custom">พิมพ์ชื่อรุ่นเอง...</option>
+          </select>
+          <select value={bot.location || ''} onChange={(e) => onSave({ location: e.target.value }, 'เปลี่ยน location แล้ว')} className={inputCls} aria-label="location">
+            {withCurrent(options.locations, bot.location).map((l) => <option key={l} value={l}>{l}</option>)}
+          </select>
+          <select value={bot.voice || ''} onChange={(e) => onSave({ voice: e.target.value }, 'เปลี่ยนเสียงแล้ว — กดทดสอบเสียงเพื่อฟัง')} className={inputCls} aria-label="เสียง">
+            {options.voices.map((v) => <option key={v} value={v}>เสียง {v}</option>)}
+          </select>
+        </div>
+        <button className={btnGhost} onClick={runScan} disabled={scanning}>
+          <SearchCheckIcon className="w-4 h-4" /> {scanning ? 'กำลังถาม Google... (ราว 10 วิ)' : 'ตรวจรุ่นทั้งหมดที่โปรเจกต์นี้ใช้ได้'}
+        </button>
+        {scanError && <p className="text-xs text-red-600">{scanError}</p>}
+        {scan && (
+          <div className="space-y-1.5">
+            <p className="text-xs text-slate-500">
+              ลอง {scan.models.length} รุ่น × {scan.locations.length} location = {scan.tried} คู่ · ใช้ได้ {scan.usable.length} คู่{scan.usable.length ? ' — กดเพื่อเลือก' : ''}
+            </p>
+            <div className="flex flex-wrap gap-1.5">
+              {scan.usable.map((u) => {
+                const cur = u.model === bot.model && u.location === bot.location;
+                return (
+                  <button
+                    key={`${u.model}@${u.location}`}
+                    onClick={() => !cur && onSave({ model: u.model, location: u.location }, `ใช้ ${u.model} ที่ ${u.location} แล้ว`)}
+                    className={`rounded-full px-3 py-1 text-xs border ${cur ? 'bg-emerald-600 border-emerald-600 text-white' : 'border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'}`}
+                  >
+                    {u.model} · {u.location}
+                  </button>
+                );
+              })}
+            </div>
+            {scan.usable.length === 0 && firstError && <p className="text-xs text-red-600">ไม่มีคู่ไหนใช้ได้ — Google ตอบ: {firstError}</p>}
+            <p className="text-xs text-slate-500">
+              {scan.catalog.length ? `แคตตาล็อกของ Google มีรุ่นคุยเสียง: ${scan.catalog.join(', ')}` : 'ดึงแคตตาล็อกรุ่นจาก Google ไม่ได้ จึงลองเฉพาะรุ่นที่ระบบรู้จัก'} · รุ่นอื่นให้เลือก “พิมพ์ชื่อรุ่นเอง”
+            </p>
+          </div>
+        )}
+      </Section>
+      <Section title="บุคลิกและคำสั่ง">
+        <textarea
+          value={instructions}
+          onChange={(e) => setInstructions(e.target.value)}
+          maxLength={4000}
+          rows={6}
+          placeholder={`เว้นว่าง = ค่าเริ่มต้น\n${placeholder}`}
+          className={inputCls}
+          aria-label="บุคลิกและคำสั่งของบอท"
+        />
         <button className={btnGhost} disabled={instructions === bot.instructions} onClick={() => onSave({ instructions }, 'บันทึกบุคลิกแล้ว — มีผลกับบทสนทนาถัดไป')}>บันทึกบุคลิก</button>
+      </Section>
+      <Section title="บัญชี Google Cloud">
+        <p className="text-xs text-slate-500 break-all">โปรเจกต์ {bot.project || '—'} · {bot.clientEmail || '—'}</p>
         <label className={`${btnGhost} cursor-pointer`}>
           <UploadIcon className="w-4 h-4" /> เปลี่ยนไฟล์ .json
           <input
@@ -429,8 +556,8 @@ const GoogleSettings: React.FC<{ bot: Bot; options: GoogleOptions; placeholder: 
             }}
           />
         </label>
-      </div>
-    </div>
+      </Section>
+    </>
   );
 };
 

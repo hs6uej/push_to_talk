@@ -100,6 +100,22 @@ router.get('/channels/:id/bots', H.auth, (req, res) => {
   res.json({ bots: rows.map(A.publicUser) });
 });
 
+// Google: ลองทุกคู่ รุ่น × location ว่าโปรเจกต์ของบอทนี้ใช้ได้จริงคู่ไหน
+const scanning = new Set();
+router.post('/bots/:id/google-models', H.auth, async (req, res) => {
+  const bot = B.getBot(Number(req.params.id));
+  if (!bot || !canManageBot(req.user, bot) || bot.provider !== 'google') return res.status(404).json({ error: 'ไม่พบบอท' });
+  if (scanning.has(bot.user_id)) return res.status(409).json({ error: 'กำลังตรวจอยู่ รอสักครู่' });
+  scanning.add(bot.user_id);
+  try {
+    res.json(await B.listGoogleModels(bot));
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  } finally {
+    scanning.delete(bot.user_id);
+  }
+});
+
 // รุ่นเสียงที่ API key ใช้ได้ — ส่ง apiKey (ก่อนสร้างบอท) หรือ id ของบอทที่มีอยู่
 router.post('/bots/models', H.auth, async (req, res) => {
   const b = req.body || {};

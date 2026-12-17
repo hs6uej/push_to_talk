@@ -29,7 +29,12 @@ const DEFAULT_INSTRUCTIONS = 'คุณเป็นผู้ช่วยที�
 const GOOGLE_TOKEN_URL = process.env.GOOGLE_TOKEN_URL || 'https://oauth2.googleapis.com/token';
 const GOOGLE_LIVE_WS_URL = process.env.GOOGLE_LIVE_WS_URL || ''; // ว่าง = wss://{location}-aiplatform.googleapis.com/...
 const GOOGLE_MODELS = ['gemini-3.8-live', 'gemini-live-2.5-flash-native-audio'];
-const GOOGLE_LOCATIONS = ['us-central1', 'asia-south1'];
+const GOOGLE_LOCATIONS = ['us-central1', 'asia-south1', 'us', 'eu', 'global']; // us / eu = multi-region
+const GOOGLE_API_URL = process.env.GOOGLE_API_URL || ''; // ว่าง = https://{host ของ location}
+// ชื่อโฮสต์ของ Vertex AI ตาม location (region, multi-region us/eu หรือ global)
+const googleHost = (loc) => (loc === 'global' ? 'aiplatform.googleapis.com' : loc === 'us' || loc === 'eu' ? `aiplatform.${loc}.rep.googleapis.com` : `${loc}-aiplatform.googleapis.com`);
+const googleWsUrl = (loc) => GOOGLE_LIVE_WS_URL || `wss://${googleHost(loc)}/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent`;
+const googleModelPath = (sa, loc, model) => `projects/${sa.project_id}/locations/${loc}/publishers/google/models/${model}`;
 const GOOGLE_VOICES = ['Kore', 'Aoede', 'Leda', 'Zephyr', 'Callirrhoe', 'Autonoe', 'Despina', 'Erinome', 'Laomedeia', 'Achernar', 'Gacrux', 'Pulcherrima', 'Vindemiatrix', 'Sulafat',
   'Puck', 'Charon', 'Fenrir', 'Orus', 'Enceladus', 'Iapetus', 'Umbriel', 'Algieba', 'Algenib', 'Rasalgethi', 'Alnilam', 'Schedar', 'Achird', 'Zubenelgenubi', 'Sadachbia', 'Sadaltager'];
 const GOOGLE_RATE = 24000; // Gemini Live ส่งเสียงออกเป็น PCM16 24 kHz (ขาเข้ารับ 16 kHz ตรงกับระบบเรา)
@@ -176,6 +181,73 @@ async function checkGoogleKey(bot) {
     rt.scheduleChannels();
   }
   return getBot(bot.user_id);
+}
+
+// ลองเปิดเซสชัน Gemini Live ด้วยรุ่น/location หนึ่ง (ไม่ส่งเสียง จึงไม่มีค่าใช้จ่าย) — บอกว่าใช้ได้จริงหรือไม่
+function probeGoogle(sa, token, location, model) {
+  return new Promise((resolve) => {
+    let done = false;
+    let ws;
+    const finish = (ok, error) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { ws.terminate(); } catch { /* ปิดไปแล้ว */ }
+      resolve({ model, location, ok, error: ok ? null : error });
+    };
+    const timer = setTimeout(() => finish(false, 'ไม่ตอบภายในเวลา'), 10000);
+    try {
+      ws = new WebSocket(googleWsUrl(location), { headers: { Authorization: `Bearer ${token}` }, handshakeTimeout: 8000 });
+    } catch (e) {
+      return finish(false, e.message);
+    }
+    ws.on('open', () => ws.send(JSON.stringify({ setup: {
+      model: googleModelPath(sa, location, model),
+      generationConfig: { responseModalities: ['AUDIO'] },
+      realtimeInputConfig: { automaticActivityDetection: { disabled: true } },
+    } })));
+    ws.on('message', (d) => { try { if (JSON.parse(d.toString()).setupComplete) finish(true); } catch { /* ไม่ใช่ JSON */ } });
+    ws.on('unexpected-response', (req, res) => { finish(false, `HTTP ${res.statusCode}`); req.destroy(); });
+    ws.on('error', (e) => finish(false, e.message));
+    ws.on('close', (code, reason) => finish(false, `${code}${String(reason || '') ? `: ${String(reason).slice(0, 160)}` : ''}`));
+  });
+}
+
+// ชื่อรุ่นคุยเสียง (Live) ที่ Google ประกาศไว้ในแคตตาล็อกของ Vertex AI — ใช้เสริมรายชื่อที่ระบบรู้จัก (ดึงไม่ได้ก็ไม่เป็นไร)
+async function googleCatalog(sa, token) {
+  const found = new Set();
+  try {
+    let pageToken = '';
+    for (let i = 0; i < 10; i++) {
+      const url = `${GOOGLE_API_URL || `https://${googleHost('us-central1')}`}/v1beta1/publishers/google/models?pageSize=200${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`;
+      const res = await fetch(url, { headers: { Authorization: `Bearer ${token}`, 'x-goog-user-project': sa.project_id }, signal: AbortSignal.timeout(15000) });
+      if (!res.ok) break;
+      const j = await res.json();
+      for (const m of j.publisherModels || []) {
+        const id = String(m.name || '').split('/').pop();
+        if (/^gemini/.test(id) && /live|native-audio/.test(id) && !/transcribe|translate|robotics|tts|image/.test(id)) found.add(id);
+      }
+      pageToken = j.nextPageToken;
+      if (!pageToken) break;
+    }
+  } catch { /* ใช้รายชื่อที่ระบบรู้จักแทน */ }
+  return [...found];
+}
+
+// ตรวจทุกคู่ รุ่น × location ว่าโปรเจกต์นี้ใช้ได้จริงคู่ไหนบ้าง
+async function listGoogleModels(bot) {
+  if (!bot.credentials) throw new Error('ยังไม่ได้อัปโหลดไฟล์ .json');
+  const sa = parseServiceAccount(bot.credentials);
+  const token = await googleAccessToken(sa);
+  const catalog = await googleCatalog(sa, token);
+  const models = [...new Set([...GOOGLE_MODELS, ...catalog, ...(bot.model ? [bot.model] : [])])].slice(0, 12);
+  const locations = [...new Set([...GOOGLE_LOCATIONS, ...(bot.location ? [bot.location] : [])])];
+  const results = await Promise.all(models.flatMap((m) => locations.map((l) => probeGoogle(sa, token, l, m))));
+  const rank = (r) => models.indexOf(r.model) * 100 + locations.indexOf(r.location);
+  const usable = results.filter((r) => r.ok).sort((a, b) => rank(a) - rank(b)).map(({ model, location }) => ({ model, location }));
+  // สาเหตุที่พบบ่อยที่สุดของคู่ที่ใช้ไม่ได้ (ช่วยบอกว่าติดสิทธิ์หรือแค่ไม่มีรุ่นนั้นใน location นั้น)
+  const failed = results.filter((r) => !r.ok);
+  return { usable, models, locations, catalog, tried: results.length, failed: failed.slice(0, 40).map(({ model, location, error }) => ({ model, location, error })) };
 }
 
 // รุ่นเสียง (realtime) ที่ API key นี้มองเห็น — เรียงรุ่นแนะนำขึ้นก่อน, ไม่เอารุ่น preview เก่าและ snapshot ลงวันที่
@@ -681,7 +753,7 @@ class GoogleSession extends BaseSession {
 
   setupMessage(bot, sa, variant) {
     const setup = {
-      model: `projects/${sa.project_id}/locations/${bot.location || GOOGLE_LOCATIONS[0]}/publishers/google/models/${bot.model || GOOGLE_MODELS[0]}`,
+      model: googleModelPath(sa, bot.location || GOOGLE_LOCATIONS[0], bot.model || GOOGLE_MODELS[0]),
       generationConfig: {
         responseModalities: ['AUDIO'],
         speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: bot.voice || GOOGLE_VOICES[0] } } },
@@ -728,8 +800,7 @@ class GoogleSession extends BaseSession {
   open(bot, sa, token, variant) {
     return new Promise((resolve, reject) => {
       const loc = bot.location || GOOGLE_LOCATIONS[0];
-      const url = GOOGLE_LIVE_WS_URL || `wss://${loc}-aiplatform.googleapis.com/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent`;
-      const ws = new WebSocket(url, { headers: { Authorization: `Bearer ${token}` }, handshakeTimeout: 10000 });
+      const ws = new WebSocket(googleWsUrl(loc), { headers: { Authorization: `Bearer ${token}` }, handshakeTimeout: 10000 });
       this.ws = ws;
       let ready = false;
       const fail = (msg, fatal) => { const e = new Error(msg); e.fatal = !!fatal; reject(e); };
@@ -948,4 +1019,4 @@ function botDto(b) {
   };
 }
 
-module.exports = { listOpenAiModels, testBot, init, onText, getBot, createBot, resetIdentity, checkActivation, dropSession, botDto, OPENAI_MODELS, OPENAI_VOICES, DEFAULT_INSTRUCTIONS, GOOGLE_MODELS, GOOGLE_VOICES, GOOGLE_LOCATIONS, parseServiceAccount };
+module.exports = { listGoogleModels, listOpenAiModels, testBot, init, onText, getBot, createBot, resetIdentity, checkActivation, dropSession, botDto, OPENAI_MODELS, OPENAI_VOICES, DEFAULT_INSTRUCTIONS, GOOGLE_MODELS, GOOGLE_VOICES, GOOGLE_LOCATIONS, parseServiceAccount };
