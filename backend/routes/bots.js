@@ -71,6 +71,45 @@ router.get('/channels/:id/bots', H.auth, (req, res) => {
   res.json({ bots: rows.map(A.publicUser) });
 });
 
+// รุ่นเสียงที่ API key ใช้ได้ — ส่ง apiKey (ก่อนสร้างบอท) หรือ id ของบอทที่มีอยู่
+router.post('/bots/models', H.auth, async (req, res) => {
+  const b = req.body || {};
+  let key;
+  if (b.id) {
+    const bot = B.getBot(Number(b.id));
+    if (!bot || !canManageBot(req.user, bot)) return res.status(404).json({ error: 'ไม่พบบอท' });
+    key = bot.api_key;
+  } else {
+    const orgId = A.activeOrgId(req.user);
+    if (!A.isSuper(req.user) && !(orgId && A.isOrgAdmin(req.user, orgId))) return res.status(403).json({ error: 'สำหรับผู้ดูแลเท่านั้น' });
+    if (!validKey(b.apiKey)) return res.status(400).json({ error: 'API key ไม่ถูกต้อง (คัดลอกจาก platform.openai.com → API keys)' });
+    key = b.apiKey.trim();
+  }
+  if (!key) return res.status(400).json({ error: 'ยังไม่ได้ใส่ API key' });
+  try {
+    res.json(await B.listOpenAiModels(key));
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+// ทดสอบเสียง: ให้บอทตอบจริง 1 ประโยค แล้วส่งเสียงกลับมาเล่นในหน้าเว็บ
+const testing = new Set();
+router.post('/bots/:id/test', H.auth, async (req, res) => {
+  const bot = loadBot(req, res);
+  if (!bot) return;
+  if (testing.has(bot.user_id)) return res.status(429).json({ error: 'กำลังทดสอบบอทตัวนี้อยู่' });
+  testing.add(bot.user_id);
+  try {
+    const r = await B.testBot(bot.user_id);
+    res.json({ audio: r.wav.toString('base64'), transcript: r.transcript, connectMs: r.connectMs, firstAudioMs: r.firstAudioMs, durationMs: r.durationMs, model: r.model, voice: r.voice });
+  } catch (e) {
+    res.status(502).json({ error: `ทดสอบไม่ผ่าน: ${e.message}` });
+  } finally {
+    testing.delete(bot.user_id);
+  }
+});
+
 router.post('/bots', H.auth, async (req, res) => {
   const b = req.body || {};
   const name = H.cleanText(b.name, 40);

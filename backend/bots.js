@@ -102,7 +102,7 @@ async function checkOpenAiKey(bot) {
     if (!bot.api_key) throw new Error('ยังไม่ได้ใส่ API key');
     const res = await fetch(`${OPENAI_API_URL}/models`, { headers: { Authorization: `Bearer ${bot.api_key}` }, signal: AbortSignal.timeout(15000) });
     if (res.status === 401) throw new Error('API key ไม่ถูกต้อง');
-    if (!res.ok) throw new Error(`OpenAI ตอบ HTTP ${res.status}`);
+    if (!res.ok && res.status !== 403) throw new Error(`OpenAI ตอบ HTTP ${res.status}`); // 403 = key จำกัดสิทธิ์ดูรายชื่อรุ่น แต่ยังใช้คุยได้
     ok = true;
   } catch (e) {
     error = `ตรวจ API key ไม่ผ่าน: ${e.message}`;
@@ -113,6 +113,54 @@ async function checkOpenAiKey(bot) {
     rt.scheduleChannels();
   }
   return getBot(bot.user_id);
+}
+
+// รุ่นเสียง (realtime) ที่ API key นี้มองเห็น — เรียงรุ่นแนะนำขึ้นก่อน, ไม่เอารุ่น preview เก่าและ snapshot ลงวันที่
+async function listOpenAiModels(apiKey) {
+  const res = await fetch(`${OPENAI_API_URL}/models`, { headers: { Authorization: `Bearer ${apiKey}` }, signal: AbortSignal.timeout(15000) });
+  if (res.status === 401) throw new Error('API key ไม่ถูกต้อง');
+  if (res.status === 403) throw new Error('key นี้ไม่มีสิทธิ์ดูรายชื่อรุ่น (key แบบจำกัดสิทธิ์) — สร้างบอทแล้วใช้ปุ่ม "ทดสอบเสียง" เพื่อเช็คแทน');
+  if (!res.ok) throw new Error(`OpenAI ตอบ HTTP ${res.status}`);
+  const ids = ((await res.json()).data || []).map((m) => m.id);
+  const realtime = ids.filter((id) => /^gpt-realtime/.test(id) && !/-\d{4}-\d{2}-\d{2}$/.test(id));
+  const rank = (id) => { const i = OPENAI_MODELS.indexOf(id); return i < 0 ? OPENAI_MODELS.length : i; };
+  realtime.sort((a, b) => rank(a) - rank(b) || b.localeCompare(a));
+  return { models: realtime, recommended: realtime[0] || null, total: ids.length };
+}
+
+// ทดสอบบอทโดยไม่ต้องเข้าห้อง: ส่งข้อความสั้นๆ ไปจริง แล้วคืนเสียงตอบเป็น WAV + เวลาที่ใช้
+// ใช้เซสชันชั่วคราวแยกจากเซสชันที่คุยในห้อง (Xiaozhi มีได้ทีละการเชื่อมต่อต่ออุปกรณ์ จึงปิดเซสชันในห้องก่อน)
+const TEST_TEXT = 'ทดสอบเสียง ช่วยแนะนำตัวสั้นๆ หนึ่งประโยค';
+async function testBot(userId) {
+  const bot = getBot(userId);
+  if (!bot) throw new Error('ไม่พบบอท');
+  if (bot.provider === 'xiaozhi') {
+    if (!bot.activated) throw new Error('บอทยังไม่ได้ผูกกับ Xiaozhi');
+    dropSession(userId);
+  }
+  const s = bot.provider === 'openai' ? new OpenAiSession(userId) : new XiaozhiSession(userId);
+  const t0 = Date.now();
+  try {
+    const cap = { chunks: [], firstAt: 0, done: null };
+    const finished = new Promise((resolve) => { cap.done = resolve; });
+    s.capture = cap;
+    await s.connect();
+    const connectMs = Date.now() - t0;
+    const t1 = Date.now();
+    s.sendText(0, TEST_TEXT);
+    await Promise.race([finished, new Promise((r) => setTimeout(r, 30000))]);
+    const pcm = Buffer.concat(cap.chunks);
+    if (!pcm.length) throw new Error((getBot(userId) || {}).last_error || 'บอทไม่ตอบภายใน 30 วินาที');
+    return {
+      wav: Buffer.concat([rt.wavHeader(pcm.length), pcm]),
+      transcript: s.turn ? s.turn.texts.join(' ') : cap.text || '',
+      connectMs, firstAudioMs: cap.firstAt - t1, durationMs: Math.round(pcm.length / 32),
+      model: bot.provider === 'openai' ? bot.model : null, voice: bot.voice,
+    };
+  } finally {
+    s.capture = null;
+    s.destroy();
+  }
 }
 
 // ---------- เซสชันกับผู้ให้บริการ (1 บอท = 1 การสนทนาในเวลาเดียวกัน) ----------
@@ -129,6 +177,7 @@ class BaseSession {
     this.turn = null;
     this.idleTimer = null;
     this.idleCloseMs = 120000;
+    this.capture = null; // โหมดทดสอบ: เก็บเสียงตอบไว้แทนการพูดในช่อง
   }
 
   sendJson(obj) {
@@ -155,6 +204,7 @@ class BaseSession {
     this.turn = null;
     clearTimeout(turn.acquireTimer);
     clearTimeout(turn.replyTimer);
+    if (this.capture) { this.capture.text = turn.texts.join(' '); this.capture.done(); }
     if (turn.handle && !turn.handle.closed) turn.handle.end({ transcript: turn.texts.join(' ') });
     if (abort) this.pAbort();
     this.touchIdle();
@@ -242,6 +292,7 @@ class BaseSession {
     const turn = this.turn;
     if (!turn || !turn.accepting) return;
     turn.ttsDone = true;
+    if (this.capture) return this.endTurn(false);
     if (turn.handle) turn.handle.end({ transcript: turn.texts.join(' ') });
     else if (!turn.pending.length) this.endTurn(false); // ไม่มีเสียงตอบ
   }
@@ -249,6 +300,10 @@ class BaseSession {
   replyAudio(pcm) {
     const turn = this.turn;
     if (!turn || !turn.accepting || turn.listening || !pcm.length) return;
+    if (this.capture) {
+      if (!this.capture.firstAt) this.capture.firstAt = Date.now();
+      return this.capture.chunks.push(pcm);
+    }
     if (turn.handle) return turn.handle.push(pcm);
     turn.pending.push(pcm);
     if (!turn.acquireSince) {
@@ -445,13 +500,14 @@ class OpenAiSession extends BaseSession {
           clearTimeout(timer);
           setError(this.userId, null);
           // ขอคำถอดเสียงของผู้พูดแยกอีกคำสั่ง — ถ้าบัญชีใช้รุ่นถอดเสียงนี้ไม่ได้ บอทยังคุยได้ตามปกติ
-          this.sendJson({ type: 'session.update', session: { type: 'realtime', audio: { input: { transcription: { model: 'gpt-transcribe' } } } } });
+          if (!this.capture) this.sendJson({ type: 'session.update', session: { type: 'realtime', audio: { input: { transcription: { model: 'gpt-transcribe' } } } } });
           return resolve();
         }
         if (m.type === 'error') {
           const msg = (m.error && m.error.message) || 'ข้อผิดพลาดจาก OpenAI';
           if (!ready) { clearTimeout(timer); reject(new Error(msg)); return ws.close(); }
           if (m.error && m.error.code !== 'response_cancel_not_active') setError(this.userId, `OpenAI: ${msg}`);
+          if (this.capture) this.endTurn(false); // โหมดทดสอบ: รายงานข้อผิดพลาดทันที
           return;
         }
         this.onEvent(m);
@@ -639,4 +695,4 @@ function botDto(b) {
   };
 }
 
-module.exports = { init, onText, getBot, createBot, resetIdentity, checkActivation, dropSession, botDto, OPENAI_MODELS, OPENAI_VOICES, DEFAULT_INSTRUCTIONS };
+module.exports = { listOpenAiModels, testBot, init, onText, getBot, createBot, resetIdentity, checkActivation, dropSession, botDto, OPENAI_MODELS, OPENAI_VOICES, DEFAULT_INSTRUCTIONS };

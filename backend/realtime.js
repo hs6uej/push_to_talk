@@ -577,5 +577,5 @@ module.exports = {
   broadcastUser, broadcastConfig, notifyRequests, notifySuper,
   init, sendToUser, sendToChannel, scheduleChannels, channelsForUser, addMessage,
   refreshUser, kickUser, closeChannel, broadcastAlert, onlineMap, broadcastPresence,
-  setHooks, beginServerTalk, setTranscript, isBusy: (channelId) => speakers.has(channelId),
+  setHooks, beginServerTalk, setTranscript, wavHeader, isBusy: (channelId) => speakers.has(channelId),
 };

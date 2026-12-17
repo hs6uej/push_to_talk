@@ -1,13 +1,56 @@
 // หน้าจัดการบอท — บอทโต้ตอบด้วยเสียง (OpenAI Realtime แบบคุยกับ ChatGPT หรือ Xiaozhi) ที่เพิ่มลงช่องได้
 import React, { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { BotIcon, PlusIcon, RefreshCwIcon, Trash2Icon, XIcon } from 'lucide-react';
+import { BotIcon, PlayIcon, PlusIcon, RefreshCwIcon, SearchCheckIcon, Trash2Icon, XIcon } from 'lucide-react';
 import { api, Bot, isSuper, Org } from '../lib/api';
 import { store, useStore } from '../lib/store';
 import AvatarEditor from '../components/AvatarEditor';
 import { Badge, btnGhost, btnPrimary, card, inputCls, PageHeader, timeAgo, Toggle } from '../components/ui';
 
 interface OpenAiOptions { models: string[]; voices: string[]; defaultInstructions: string }
+interface KeyModels { models: string[]; recommended: string | null; total: number }
+interface TestResult { audio: string; transcript: string; connectMs: number; firstAudioMs: number; durationMs: number; model: string | null; voice: string | null }
+
+// ปุ่มทดสอบเสียง: ให้บอทตอบจริง 1 ประโยคแล้วเล่นในหน้านี้ (ไม่ต้องเข้าห้อง) พร้อมบอกเวลาที่ใช้หรือสาเหตุที่ไม่ผ่าน
+const TestVoice: React.FC<{ bot: Bot }> = ({ bot }) => {
+  const [state, setState] = useState<'idle' | 'running'>('idle');
+  const [result, setResult] = useState<TestResult | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const run = async () => {
+    setState('running');
+    setError(null);
+    setResult(null);
+    try {
+      const r = await api.post<TestResult>(`/api/bots/${bot.id}/test`);
+      setResult(r);
+      new Audio(`data:audio/wav;base64,${r.audio}`).play().catch(() => {});
+    } catch (e: any) {
+      setError(e.message);
+    }
+    setState('idle');
+  };
+  return (
+    <div className="space-y-1.5">
+      <div className="flex flex-wrap items-center gap-2">
+        <button className={btnGhost} onClick={run} disabled={state === 'running'}>
+          <PlayIcon className="w-4 h-4" /> {state === 'running' ? 'กำลังทดสอบ...' : 'ทดสอบเสียง'}
+        </button>
+        {result && (
+          <span className="text-xs text-emerald-700 dark:text-emerald-400">
+            ✓ ใช้ได้{result.model ? ` · ${result.model}` : ''}{result.voice ? ` · เสียง ${result.voice}` : ''} · เริ่มตอบใน {(result.firstAudioMs / 1000).toFixed(1)} วิ
+          </span>
+        )}
+      </div>
+      {result && (
+        <>
+          <audio controls src={`data:audio/wav;base64,${result.audio}`} className="w-full h-9" />
+          {result.transcript && <p className="text-xs text-slate-500">“{result.transcript}”</p>}
+        </>
+      )}
+      {error && <p className="text-xs text-red-600">{error}</p>}
+    </div>
+  );
+};
 const MODEL_HINT: Record<string, string> = { 'gpt-realtime-2.1': 'ฉลาดสุด', 'gpt-realtime-2.1-mini': 'เร็วและถูกกว่า', 'gpt-realtime': 'รุ่นก่อน' };
 
 const Bots: React.FC = () => {
@@ -23,6 +66,22 @@ const Bots: React.FC = () => {
   const [model, setModel] = useState('');
   const [voice, setVoice] = useState('');
   const [openai, setOpenai] = useState<OpenAiOptions>({ models: [], voices: [], defaultInstructions: '' });
+  const [keyModels, setKeyModels] = useState<KeyModels | null>(null); // รุ่นที่ key ในฟอร์มสร้างใช้ได้
+  const [checking, setChecking] = useState(false);
+
+  const checkKey = async () => {
+    setChecking(true);
+    try {
+      const r = await api.post<KeyModels>('/api/bots/models', { apiKey });
+      setKeyModels(r);
+      if (r.recommended) setModel(r.recommended);
+      store.toast(r.models.length ? `key ใช้ได้ — มีรุ่นเสียง ${r.models.length} รุ่น` : 'key ใช้ได้ แต่ไม่พบรุ่นเสียง (realtime) ในบัญชีนี้', r.models.length ? 'info' : 'error');
+    } catch (e: any) {
+      setKeyModels(null);
+      store.toast(e.message, 'error');
+    }
+    setChecking(false);
+  };
   const superUser = isSuper(me);
 
   const load = useCallback(() => {
@@ -105,14 +164,24 @@ const Bots: React.FC = () => {
           </div>
           {provider === 'openai' && (
             <div className="flex flex-wrap gap-2">
-              <input type="password" autoComplete="off" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder="OpenAI API key (sk-...)" className={`${inputCls} flex-1 min-w-[14rem] font-mono`} aria-label="OpenAI API key" />
+              <input type="password" autoComplete="off" value={apiKey} onChange={(e) => { setApiKey(e.target.value); setKeyModels(null); }} placeholder="OpenAI API key (sk-...)" className={`${inputCls} flex-1 min-w-[14rem] font-mono`} aria-label="OpenAI API key" />
+              <button type="button" className={btnGhost} disabled={checking || !apiKey.trim()} onClick={checkKey}>
+                <SearchCheckIcon className="w-4 h-4" /> {checking ? 'กำลังตรวจ...' : 'ตรวจ key / รุ่นที่ใช้ได้'}
+              </button>
               <select value={model} onChange={(e) => setModel(e.target.value)} className={`${inputCls} w-auto`} aria-label="รุ่น">
-                {openai.models.map((m) => <option key={m} value={m}>{m}{MODEL_HINT[m] ? ` — ${MODEL_HINT[m]}` : ''}</option>)}
+                {(keyModels?.models.length ? keyModels.models : openai.models).map((m) => <option key={m} value={m}>{m}{MODEL_HINT[m] ? ` — ${MODEL_HINT[m]}` : ''}</option>)}
               </select>
               <select value={voice} onChange={(e) => setVoice(e.target.value)} className={`${inputCls} w-auto`} aria-label="เสียง">
                 {openai.voices.map((v) => <option key={v} value={v}>เสียง {v}</option>)}
               </select>
             </div>
+          )}
+          {provider === 'openai' && (
+            <p className="text-xs text-slate-500">
+              {keyModels
+                ? keyModels.models.length ? `✓ key นี้ใช้ได้กับ: ${keyModels.models.join(', ')}` : 'key นี้ไม่มีรุ่นเสียง (realtime) ให้ใช้ — ตรวจสิทธิ์/ยอดเงินในบัญชี OpenAI'
+                : 'กด “ตรวจ key / รุ่นที่ใช้ได้” เพื่อดูว่า key นี้ใช้รุ่นไหนได้บ้างก่อนสร้าง'}
+            </p>
           )}
           <button className={btnPrimary} disabled={busy || !name.trim() || (provider === 'openai' && !apiKey.trim())}><PlusIcon className="w-4 h-4" /> {busy ? 'กำลังสร้าง...' : 'สร้างบอท'}</button>
         </form>
@@ -174,6 +243,7 @@ const Bots: React.FC = () => {
                   </button>
                 </div>
               )}
+              {b.activated && b.enabled && <TestVoice bot={b} />}
               {b.lastError && <p className="text-xs text-red-600">{b.lastError}</p>}
 
               <div className="divide-y dark:divide-slate-800 border-y dark:border-slate-800">
@@ -227,18 +297,27 @@ const Bots: React.FC = () => {
 const OpenAiSettings: React.FC<{ bot: Bot; options: OpenAiOptions; onSave: (body: object, ok: string) => void }> = ({ bot, options, onSave }) => {
   const [instructions, setInstructions] = useState(bot.instructions);
   const [key, setKey] = useState('');
+  const [usable, setUsable] = useState<string[] | null>(null); // รุ่นที่ key ของบอทนี้ใช้ได้ (null = ยังไม่ทราบ)
   useEffect(() => setInstructions(bot.instructions), [bot.instructions]);
-  const models = bot.model && !options.models.includes(bot.model) ? [bot.model, ...options.models] : options.models;
+  useEffect(() => {
+    if (!bot.hasKey || !bot.activated) return;
+    api.post<KeyModels>('/api/bots/models', { id: bot.id }).then((r) => setUsable(r.models)).catch(() => setUsable(null));
+  }, [bot.id, bot.hasKey, bot.activated]);
+  const base = usable?.length ? usable : options.models;
+  const models = bot.model && !base.includes(bot.model) ? [bot.model, ...base] : base;
+  const modelBlocked = !!usable?.length && !!bot.model && !usable.includes(bot.model);
   return (
     <div className="space-y-2">
       <div className="flex flex-wrap gap-2">
         <select value={bot.model || ''} onChange={(e) => onSave({ model: e.target.value }, 'เปลี่ยนรุ่นแล้ว')} className={`${inputCls} w-auto`} aria-label="รุ่น">
-          {models.map((m) => <option key={m} value={m}>{m}{MODEL_HINT[m] ? ` — ${MODEL_HINT[m]}` : ''}</option>)}
+          {models.map((m) => <option key={m} value={m}>{m}{usable?.length && !usable.includes(m) ? ' — key นี้ใช้ไม่ได้' : MODEL_HINT[m] ? ` — ${MODEL_HINT[m]}` : ''}</option>)}
         </select>
         <select value={bot.voice || ''} onChange={(e) => onSave({ voice: e.target.value }, 'เปลี่ยนเสียงแล้ว')} className={`${inputCls} w-auto`} aria-label="เสียง">
           {options.voices.map((v) => <option key={v} value={v}>เสียง {v}</option>)}
         </select>
       </div>
+      {modelBlocked && <p className="text-xs text-red-600">key นี้ใช้รุ่น {bot.model} ไม่ได้ — เลือกรุ่นอื่นจากรายการ ({usable!.join(', ')})</p>}
+      {usable?.length ? <p className="text-xs text-slate-500">รุ่นที่ key นี้ใช้ได้: {usable.join(', ')}</p> : null}
       <textarea
         value={instructions}
         onChange={(e) => setInstructions(e.target.value)}
