@@ -75,8 +75,11 @@ export interface User {
 
 // บอทโต้ตอบ: OpenAI Realtime หรือ Xiaozhi (id = id ผู้ใช้ของบอท)
 export interface Bot extends User {
-  provider: 'openai' | 'xiaozhi';
-  model: string | null;      // เฉพาะ OpenAI
+  provider: 'openai' | 'google' | 'xiaozhi';
+  model: string | null;      // เฉพาะ OpenAI / Google
+  location: string | null;   // เฉพาะ Google (region ของ Vertex AI)
+  project: string | null;
+  clientEmail: string | null;
   voice: string | null;
   instructions: string;
   hasKey: boolean;

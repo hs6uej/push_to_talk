@@ -1,9 +1,11 @@
-// bots.js — บอทโต้ตอบด้วยเสียง มี 2 ชนิด (provider):
+// bots.js — บอทโต้ตอบด้วยเสียง มี 3 ชนิด (provider):
 //   openai  — OpenAI Realtime API (เสียง→เสียงโดยตรง แบบโหมดคุยเสียงของ ChatGPT) ใช้ API key
+//   google  — Gemini Live API บน Google Cloud Vertex AI (เสียง→เสียง) ใช้ไฟล์ service account .json
 //   xiaozhi — "อุปกรณ์จำลอง" ที่ผูกกับ agent ใน xiaozhi.me ด้วยรหัสเปิดใช้งาน 6 หลัก
 // เมื่อมีคนพูด/พิมพ์ในช่องที่บอทเป็นสมาชิก: ส่งเสียงไปให้ผู้ให้บริการ → รับเสียงตอบกลับมาพูดในช่อง
 const crypto = require('crypto');
 const WebSocket = require('ws');
+const jwt = require('jsonwebtoken');
 const OpusScript = require('opusscript');
 const { db, uniqueCode } = require('./db');
 const A = require('./access');
@@ -23,6 +25,47 @@ const OPENAI_MODELS = ['gpt-realtime-2.1', 'gpt-realtime-2.1-mini', 'gpt-realtim
 const OPENAI_VOICES = ['marin', 'cedar', 'alloy', 'ash', 'ballad', 'coral', 'echo', 'sage', 'shimmer', 'verse'];
 const OPENAI_RATE = 24000; // Realtime API รับ/ส่ง PCM16 ที่ 24 kHz เท่านั้น
 const DEFAULT_INSTRUCTIONS = 'คุณเป็นผู้ช่วยที่คุยด้วยเสียงในห้องวิทยุสื่อสารแบบกดเพื่อพูด ตอบเป็นภาษาไทยที่เป็นธรรมชาติเหมือนคนคุยกัน กระชับ ตรงประเด็น ถ้าไม่แน่ใจให้บอกตรงๆ ว่าไม่แน่ใจ ถ้าผู้ใช้พูดภาษาอื่นให้ตอบภาษานั้น';
+
+const GOOGLE_TOKEN_URL = process.env.GOOGLE_TOKEN_URL || 'https://oauth2.googleapis.com/token';
+const GOOGLE_LIVE_WS_URL = process.env.GOOGLE_LIVE_WS_URL || ''; // ว่าง = wss://{location}-aiplatform.googleapis.com/...
+const GOOGLE_MODELS = ['gemini-3.8-live', 'gemini-live-2.5-flash-native-audio'];
+const GOOGLE_LOCATIONS = ['us-central1', 'asia-south1'];
+const GOOGLE_VOICES = ['Kore', 'Aoede', 'Leda', 'Zephyr', 'Callirrhoe', 'Autonoe', 'Despina', 'Erinome', 'Laomedeia', 'Achernar', 'Gacrux', 'Pulcherrima', 'Vindemiatrix', 'Sulafat',
+  'Puck', 'Charon', 'Fenrir', 'Orus', 'Enceladus', 'Iapetus', 'Umbriel', 'Algieba', 'Algenib', 'Rasalgethi', 'Alnilam', 'Schedar', 'Achird', 'Zubenelgenubi', 'Sadachbia', 'Sadaltager'];
+const GOOGLE_RATE = 24000; // Gemini Live ส่งเสียงออกเป็น PCM16 24 kHz (ขาเข้ารับ 16 kHz ตรงกับระบบเรา)
+
+// ตรวจ/อ่านไฟล์ service account .json — คืน object หรือ throw พร้อมข้อความที่ผู้ใช้เข้าใจ
+function parseServiceAccount(raw) {
+  let j;
+  try { j = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch { throw new Error('ไฟล์ .json อ่านไม่ได้'); }
+  if (!j || j.type !== 'service_account' || !j.client_email || !j.private_key || !j.project_id) {
+    throw new Error('ไม่ใช่ไฟล์ service account ของ Google Cloud (ต้องมี type=service_account, project_id, client_email, private_key)');
+  }
+  return j;
+}
+
+// แลก service account เป็น access token (เก็บไว้ใช้ซ้ำจนใกล้หมดอายุ)
+const googleTokens = new Map(); // client_email -> { token, exp }
+async function googleAccessToken(sa) {
+  const cached = googleTokens.get(sa.client_email);
+  if (cached && cached.exp > Date.now() + 60000) return cached.token;
+  const now = Math.floor(Date.now() / 1000);
+  let assertion;
+  try {
+    assertion = jwt.sign({ iss: sa.client_email, scope: 'https://www.googleapis.com/auth/cloud-platform', aud: 'https://oauth2.googleapis.com/token', iat: now, exp: now + 3600 }, sa.private_key, { algorithm: 'RS256' });
+  } catch {
+    throw new Error('private_key ในไฟล์ .json ใช้ไม่ได้');
+  }
+  // ใช้ที่อยู่ของ Google เสมอ ไม่ใช้ token_uri จากไฟล์
+  const res = await fetch(GOOGLE_TOKEN_URL, {
+    method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion }), signal: AbortSignal.timeout(15000),
+  });
+  const j = await res.json().catch(() => ({}));
+  if (!res.ok || !j.access_token) throw new Error(`Google ไม่ออก token ให้: ${j.error_description || j.error || `HTTP ${res.status}`}`);
+  googleTokens.set(sa.client_email, { token: j.access_token, exp: Date.now() + (j.expires_in || 3600) * 1000 });
+  return j.access_token;
+}
 
 // แปลง sample rate แบบ linear interpolation (เก็บสถานะข้ามชิ้นเพื่อไม่ให้เสียงสะดุด)
 class Resampler {
@@ -63,6 +106,7 @@ async function checkActivation(userId) {
   const bot = getBot(userId);
   if (!bot) return null;
   if (bot.provider === 'openai') return checkOpenAiKey(bot);
+  if (bot.provider === 'google') return checkGoogleKey(bot);
   try {
     const res = await fetch(OTA_URL, {
       method: 'POST',
@@ -115,6 +159,25 @@ async function checkOpenAiKey(bot) {
   return getBot(bot.user_id);
 }
 
+// Google: บอท "พร้อมใช้งาน" เมื่อไฟล์ .json ขอ token ได้จริง (สิทธิ์ใช้ Vertex AI ของโปรเจกต์ตรวจด้วยปุ่มทดสอบเสียง)
+async function checkGoogleKey(bot) {
+  let ok = false;
+  let error = null;
+  try {
+    if (!bot.credentials) throw new Error('ยังไม่ได้อัปโหลดไฟล์ .json');
+    await googleAccessToken(parseServiceAccount(bot.credentials));
+    ok = true;
+  } catch (e) {
+    error = `ตรวจไฟล์ .json ไม่ผ่าน: ${e.message}`;
+  }
+  db.prepare('UPDATE bots SET activated = ?, last_error = ? WHERE user_id = ?').run(ok ? 1 : 0, error, bot.user_id);
+  if (!!bot.activated !== ok) {
+    rt.broadcastPresence();
+    rt.scheduleChannels();
+  }
+  return getBot(bot.user_id);
+}
+
 // รุ่นเสียง (realtime) ที่ API key นี้มองเห็น — เรียงรุ่นแนะนำขึ้นก่อน, ไม่เอารุ่น preview เก่าและ snapshot ลงวันที่
 async function listOpenAiModels(apiKey) {
   const res = await fetch(`${OPENAI_API_URL}/models`, { headers: { Authorization: `Bearer ${apiKey}` }, signal: AbortSignal.timeout(15000) });
@@ -138,7 +201,7 @@ async function testBot(userId) {
     if (!bot.activated) throw new Error('บอทยังไม่ได้ผูกกับ Xiaozhi');
     dropSession(userId);
   }
-  const s = bot.provider === 'openai' ? new OpenAiSession(userId) : new XiaozhiSession(userId);
+  const s = newSession(bot);
   const t0 = Date.now();
   try {
     const cap = { chunks: [], firstAt: 0, done: null };
@@ -155,7 +218,7 @@ async function testBot(userId) {
       wav: Buffer.concat([rt.wavHeader(pcm.length), pcm]),
       transcript: s.turn ? s.turn.texts.join(' ') : cap.text || '',
       connectMs, firstAudioMs: cap.firstAt - t1, durationMs: Math.round(pcm.length / 32),
-      model: bot.provider === 'openai' ? bot.model : null, voice: bot.voice,
+      model: bot.provider === 'xiaozhi' ? null : bot.model, voice: bot.voice,
     };
   } finally {
     s.capture = null;
@@ -600,10 +663,193 @@ class OpenAiSession extends BaseSession {
   }
 }
 
+// ---------- Google Gemini Live บน Vertex AI (เสียง→เสียง) ----------
+// โหมดกดเพื่อพูด: ปิดตัวตรวจจับเสียงของ Google แล้วบอกเองด้วย activityStart / activityEnd
+// การเชื่อมต่ออยู่ได้ราว 10 นาที จึงเก็บ "handle" ไว้ต่อบทสนทนาเดิมเมื่อเชื่อมใหม่ (บอทยังจำบริบทได้)
+class GoogleSession extends BaseSession {
+  constructor(userId) {
+    super(userId);
+    this.idleCloseMs = 9 * 60000;
+    this.handle = null;      // สำหรับต่อบทสนทนาเดิม
+    this.minimal = false;    // true = เซิร์ฟเวอร์ไม่รับค่าตั้งเสริม จึงใช้ค่าตั้งขั้นต่ำ
+    this.accept = false;     // รับเสียงตอบเฉพาะหลังส่งคำถามของรอบนี้แล้ว (กันเสียงค้างจากรอบที่ถูกแทรก)
+    this.outText = '';
+    this.inText = '';
+    this.lastUserMsg = null;
+    this.down = null;
+  }
+
+  setupMessage(bot, sa, variant) {
+    const setup = {
+      model: `projects/${sa.project_id}/locations/${bot.location || GOOGLE_LOCATIONS[0]}/publishers/google/models/${bot.model || GOOGLE_MODELS[0]}`,
+      generationConfig: {
+        responseModalities: ['AUDIO'],
+        speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: bot.voice || GOOGLE_VOICES[0] } } },
+      },
+      systemInstruction: { parts: [{ text: bot.instructions || DEFAULT_INSTRUCTIONS }] },
+      realtimeInputConfig: { automaticActivityDetection: { disabled: true } },
+    };
+    if (variant !== 'minimal') {
+      setup.inputAudioTranscription = {};
+      setup.outputAudioTranscription = {};
+      setup.contextWindowCompression = { slidingWindow: {} };
+      setup.sessionResumption = variant === 'resume' && this.handle ? { handle: this.handle } : {};
+    }
+    return { setup };
+  }
+
+  // ลองเชื่อมตามลำดับ: ต่อบทสนทนาเดิม → เริ่มใหม่พร้อมค่าตั้งเสริม → ค่าตั้งขั้นต่ำ
+  connect() {
+    if (this.ws && this.ws.readyState <= WebSocket.OPEN) return this.ready;
+    const variants = this.minimal ? ['minimal'] : [...(this.handle ? ['resume'] : []), 'full', 'minimal'];
+    this.ready = (async () => {
+      const bot = getBot(this.userId);
+      if (!bot || !bot.credentials) throw new Error('ยังไม่ได้อัปโหลดไฟล์ .json');
+      const sa = parseServiceAccount(bot.credentials);
+      const token = await googleAccessToken(sa);
+      let lastErr;
+      for (const variant of variants) {
+        try {
+          await this.open(bot, sa, token, variant);
+          if (variant === 'minimal') this.minimal = true;
+          return;
+        } catch (e) {
+          lastErr = e;
+          if (variant === 'resume') this.handle = null;
+          if (e.fatal) break; // สิทธิ์/โปรเจกต์ผิด ลองแบบอื่นก็ไม่ผ่าน
+        }
+      }
+      throw lastErr;
+    })();
+    this.ready.catch((e) => setError(this.userId, `เชื่อมต่อ Google ไม่สำเร็จ: ${e.message}`));
+    return this.ready;
+  }
+
+  open(bot, sa, token, variant) {
+    return new Promise((resolve, reject) => {
+      const loc = bot.location || GOOGLE_LOCATIONS[0];
+      const url = GOOGLE_LIVE_WS_URL || `wss://${loc}-aiplatform.googleapis.com/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent`;
+      const ws = new WebSocket(url, { headers: { Authorization: `Bearer ${token}` }, handshakeTimeout: 10000 });
+      this.ws = ws;
+      let ready = false;
+      const fail = (msg, fatal) => { const e = new Error(msg); e.fatal = !!fatal; reject(e); };
+      const timer = setTimeout(() => { fail('Google ไม่ตอบรับการเชื่อมต่อ'); ws.terminate(); }, 15000);
+      ws.on('open', () => ws.send(JSON.stringify(this.setupMessage(bot, sa, variant))));
+      ws.on('message', (data) => { // Google ส่ง JSON มาในเฟรมแบบ binary ได้
+        let m;
+        try { m = JSON.parse(data.toString()); } catch { return; }
+        if (m.setupComplete && !ready) {
+          ready = true;
+          clearTimeout(timer);
+          setError(this.userId, null);
+          return resolve();
+        }
+        this.onEvent(m);
+      });
+      ws.on('unexpected-response', (req, res) => {
+        clearTimeout(timer);
+        const hint = res.statusCode === 403 ? ' — service account ไม่มีสิทธิ์ใช้ Vertex AI (ให้ role "Vertex AI User") หรือโปรเจกต์ยังไม่เปิด Vertex AI API'
+          : res.statusCode === 404 ? ' — ตรวจ location/รุ่น' : '';
+        fail(`Google ตอบ HTTP ${res.statusCode}${hint}`, res.statusCode === 401 || res.statusCode === 403);
+        req.destroy();
+        if (this.ws === ws) this.ws = null;
+      });
+      ws.on('error', (e) => fail(e.message));
+      ws.on('close', (code, reason) => {
+        clearTimeout(timer);
+        const why = String(reason || '').slice(0, 200);
+        if (!ready) fail(`Google ปฏิเสธการตั้งค่า (${code}${why ? `: ${why}` : ''})`, /permission|denied|not enabled|billing/i.test(why));
+        if (this.ws === ws) {
+          this.ws = null;
+          this.accept = false;
+          if (ready && this.turn && code !== 1000) setError(this.userId, `Google ปิดการเชื่อมต่อ (${code}${why ? `: ${why}` : ''})`);
+          if (ready) this.endTurn(false);
+        }
+      });
+    });
+  }
+
+  pListenStart() {
+    this.accept = false;
+    this.inText = '';
+    this.sendJson({ realtimeInput: { activityStart: {} } }); // ถ้าบอทยังพูดค้างอยู่ จะถูกตัดทันที
+  }
+
+  pAudio(pcm) {
+    this.sendJson({ realtimeInput: { audio: { data: pcm.toString('base64'), mimeType: 'audio/pcm;rate=16000' } } });
+  }
+
+  beginReply() {
+    this.accept = true;
+    this.outText = '';
+    this.down = new Resampler(GOOGLE_RATE, SAMPLE_RATE);
+  }
+
+  pListenStop() {
+    this.lastUserMsg = this.turn ? this.turn.userMessageId : null;
+    this.beginReply();
+    this.sendJson({ realtimeInput: { activityEnd: {} } });
+  }
+
+  pText(text, speaker) {
+    this.lastUserMsg = null;
+    this.inText = '';
+    this.beginReply();
+    this.sendJson({ clientContent: { turns: [{ role: 'user', parts: [{ text: speaker ? `${speaker}: ${text}` : text }] }], turnComplete: true } });
+  }
+
+  pAbort() {
+    this.accept = false; // Gemini ไม่มีคำสั่งยกเลิกโดยตรง — เสียงที่เหลือถูกทิ้ง และถูกตัดจริงเมื่อเริ่มรอบถัดไป
+  }
+
+  flushUserText() {
+    if (this.lastUserMsg && this.inText.trim()) {
+      this.userTranscript(this.inText.trim(), this.lastUserMsg);
+      this.lastUserMsg = null;
+    }
+  }
+
+  onEvent(m) {
+    if (m.sessionResumptionUpdate) {
+      if (m.sessionResumptionUpdate.resumable && m.sessionResumptionUpdate.newHandle) this.handle = m.sessionResumptionUpdate.newHandle;
+      return;
+    }
+    const sc = m.serverContent;
+    if (!sc) return;
+    if (sc.inputTranscription && sc.inputTranscription.text) {
+      this.inText += sc.inputTranscription.text;
+      if (sc.inputTranscription.finished) this.flushUserText();
+    }
+    if (!this.accept) return;
+    if (sc.outputTranscription && sc.outputTranscription.text) this.outText += sc.outputTranscription.text;
+    for (const part of (sc.modelTurn && sc.modelTurn.parts) || []) {
+      const d = part.inlineData && part.inlineData.data;
+      if (!d) continue;
+      if (this.turn && !this.turn.accepting) this.replyStarted();
+      this.replyAudio(this.down.process(Buffer.from(d, 'base64')));
+    }
+    if (sc.turnComplete) {
+      this.accept = false;
+      this.flushUserText();
+      if (this.turn && !this.turn.accepting) return this.endTurn(false); // ไม่มีเสียงตอบ (เช่น ฟังไม่ออก)
+      this.replyText(this.outText.trim());
+      this.replyDone();
+    }
+  }
+}
+
+function newSession(bot) {
+  if (bot && bot.provider === 'openai') return new OpenAiSession(bot.user_id);
+  if (bot && bot.provider === 'google') return new GoogleSession(bot.user_id);
+  return new XiaozhiSession(bot ? bot.user_id : 0);
+}
+
 function sessionOf(userId) {
   if (!sessions.has(userId)) {
     const bot = getBot(userId);
-    sessions.set(userId, bot && bot.provider === 'openai' ? new OpenAiSession(userId) : new XiaozhiSession(userId));
+    const s = newSession(bot);
+    s.userId = userId;
+    sessions.set(userId, s);
   }
   return sessions.get(userId);
 }
@@ -648,7 +894,7 @@ function onText(channelId, user, text) {
 }
 
 // ---------- จัดการบอท ----------
-function createBot({ name, orgId, createdBy, provider = 'xiaozhi', apiKey = null, model = null, voice = null, instructions = null }) {
+function createBot({ name, orgId, createdBy, provider = 'xiaozhi', apiKey = null, model = null, voice = null, instructions = null, credentials = null, location = null }) {
   const { deviceId, clientId } = provider === 'xiaozhi' ? newIdentity() : { deviceId: '', clientId: '' };
   const now = Date.now();
   return db.transaction(() => {
@@ -656,8 +902,8 @@ function createBot({ name, orgId, createdBy, provider = 'xiaozhi', apiKey = null
     do { username = `bot_${crypto.randomBytes(4).toString('hex')}`; } while (db.prepare('SELECT 1 FROM users WHERE username = ?').get(username));
     const info = db.prepare("INSERT INTO users (username, password_hash, role, display_name, is_bot, friend_code, created_at) VALUES (?, '!', 'user', ?, 1, ?, ?)")
       .run(username, name, uniqueCode('users', 'friend_code'), now);
-    db.prepare('INSERT INTO bots (user_id, org_id, provider, device_id, client_id, api_key, model, voice, instructions, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(info.lastInsertRowid, orgId || null, provider, deviceId, clientId, apiKey, model, voice, instructions, createdBy, now);
+    db.prepare('INSERT INTO bots (user_id, org_id, provider, device_id, client_id, api_key, model, voice, instructions, credentials, location, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(info.lastInsertRowid, orgId || null, provider, deviceId, clientId, apiKey, model, voice, instructions, credentials, location, createdBy, now);
     return Number(info.lastInsertRowid);
   })();
 }
@@ -670,6 +916,10 @@ function resetIdentity(userId) {
     .run(deviceId, clientId, userId);
 }
 
+function googleInfo(b) {
+  try { const sa = JSON.parse(b.credentials); return { project: sa.project_id || null, email: sa.client_email || null }; } catch { return { project: null, email: null }; }
+}
+
 function botDto(b) {
   const u = A.getUser(b.user_id);
   const s = sessions.get(b.user_id);
@@ -679,7 +929,10 @@ function botDto(b) {
     model: b.model,
     voice: b.voice,
     instructions: b.instructions || '',
-    hasKey: !!b.api_key, // ไม่ส่ง API key กลับไปที่หน้าเว็บ
+    hasKey: !!(b.api_key || b.credentials), // ไม่ส่ง API key / ไฟล์ .json กลับไปที่หน้าเว็บ
+    location: b.location,
+    project: b.provider === 'google' ? googleInfo(b).project : null,       // ชื่อโปรเจกต์และอีเมลของ service account ไม่ใช่ความลับ
+    clientEmail: b.provider === 'google' ? googleInfo(b).email : null,
     botOrgId: b.org_id,
     botOrgName: b.org_id ? (A.getOrg(b.org_id) || {}).name || null : null,
     activated: !!b.activated,
@@ -695,4 +948,4 @@ function botDto(b) {
   };
 }
 
-module.exports = { listOpenAiModels, testBot, init, onText, getBot, createBot, resetIdentity, checkActivation, dropSession, botDto, OPENAI_MODELS, OPENAI_VOICES, DEFAULT_INSTRUCTIONS };
+module.exports = { listOpenAiModels, testBot, init, onText, getBot, createBot, resetIdentity, checkActivation, dropSession, botDto, OPENAI_MODELS, OPENAI_VOICES, DEFAULT_INSTRUCTIONS, GOOGLE_MODELS, GOOGLE_VOICES, GOOGLE_LOCATIONS, parseServiceAccount };

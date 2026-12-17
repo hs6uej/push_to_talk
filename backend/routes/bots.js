@@ -1,4 +1,4 @@
-// routes/bots.js — จัดการบอทโต้ตอบ (OpenAI Realtime / Xiaozhi): Super admin (บอทส่วนกลาง/ทุกองค์กร) และแอดมินองค์กร (บอทขององค์กรตัวเอง)
+// routes/bots.js — จัดการบอทโต้ตอบ (OpenAI Realtime / Google Gemini Live / Xiaozhi): Super admin (บอทส่วนกลาง/ทุกองค์กร) และแอดมินองค์กร (บอทขององค์กรตัวเอง)
 const express = require('express');
 const { db, audit } = require('../db');
 const A = require('../access');
@@ -40,8 +40,35 @@ function openAiFields(b, { requireKey }) {
   if (b.instructions !== undefined) out.instructions = H.cleanText(b.instructions, 4000) || null;
   return out;
 }
-// ไม่บันทึก API key ลง audit log
-const safeBody = ({ apiKey, ...rest }) => (apiKey === undefined ? rest : { ...rest, apiKey: '(เปลี่ยน)' });
+// ค่าตั้งของบอท Google จาก body — credentials = เนื้อหาไฟล์ service account .json
+function googleFields(b, { requireKey }) {
+  const out = {};
+  if (b.credentials !== undefined || requireKey) {
+    try {
+      out.credentials = JSON.stringify(B.parseServiceAccount(b.credentials));
+    } catch (e) {
+      return { error: e.message };
+    }
+  }
+  if (b.location !== undefined) {
+    const location = H.cleanText(b.location, 40);
+    if (!/^[a-z]+(-[a-z]+\d+)?$/.test(location)) return { error: 'location ไม่ถูกต้อง (เช่น us-central1)' }; // ใช้ประกอบชื่อโฮสต์ จึงรับเฉพาะรูปแบบ region
+    out.location = location;
+  }
+  if (b.model !== undefined) {
+    const model = H.cleanText(b.model, 60);
+    if (!/^[\w.-]+$/.test(model)) return { error: 'ชื่อรุ่นไม่ถูกต้อง' };
+    out.model = model;
+  }
+  if (b.voice !== undefined) {
+    if (!B.GOOGLE_VOICES.includes(b.voice)) return { error: 'เสียงไม่ถูกต้อง' };
+    out.voice = b.voice;
+  }
+  if (b.instructions !== undefined) out.instructions = H.cleanText(b.instructions, 4000) || null;
+  return out;
+}
+// ไม่บันทึก API key / ไฟล์ .json ลง audit log
+const safeBody = ({ apiKey, credentials, ...rest }) => ({ ...rest, ...(apiKey === undefined ? {} : { apiKey: '(เปลี่ยน)' }), ...(credentials === undefined ? {} : { credentials: '(เปลี่ยน)' }) });
 
 function refresh(userId) {
   rt.broadcastUser(userId);
@@ -56,7 +83,9 @@ router.get('/bots', H.auth, (req, res) => {
   const rows = A.isSuper(req.user)
     ? db.prepare('SELECT * FROM bots ORDER BY created_at').all()
     : db.prepare('SELECT * FROM bots WHERE org_id = ? ORDER BY created_at').all(orgId);
-  res.json({ bots: rows.map(B.botDto), openai: { models: B.OPENAI_MODELS, voices: B.OPENAI_VOICES, defaultInstructions: B.DEFAULT_INSTRUCTIONS } });
+  res.json({ bots: rows.map(B.botDto), openai: { models: B.OPENAI_MODELS, voices: B.OPENAI_VOICES, defaultInstructions: B.DEFAULT_INSTRUCTIONS },
+    google: { models: B.GOOGLE_MODELS, voices: B.GOOGLE_VOICES, locations: B.GOOGLE_LOCATIONS },
+  });
 });
 
 // บอทที่เพิ่มเข้าช่องนี้ได้ (ยังไม่ได้เป็นสมาชิก) — ใช้ในหน้าข้อมูลช่อง
@@ -77,7 +106,7 @@ router.post('/bots/models', H.auth, async (req, res) => {
   let key;
   if (b.id) {
     const bot = B.getBot(Number(b.id));
-    if (!bot || !canManageBot(req.user, bot)) return res.status(404).json({ error: 'ไม่พบบอท' });
+    if (!bot || !canManageBot(req.user, bot) || bot.provider !== 'openai') return res.status(404).json({ error: 'ไม่พบบอท' });
     key = bot.api_key;
   } else {
     const orgId = A.activeOrgId(req.user);
@@ -122,12 +151,16 @@ router.post('/bots', H.auth, async (req, res) => {
     orgId = A.activeOrgId(req.user);
     if (!orgId || !A.isOrgAdmin(req.user, orgId)) return res.status(403).json({ error: 'สำหรับผู้ดูแลเท่านั้น' });
   }
-  const provider = b.provider === 'openai' ? 'openai' : 'xiaozhi';
+  const provider = ['openai', 'google'].includes(b.provider) ? b.provider : 'xiaozhi';
   let extra = {};
   if (provider === 'openai') {
     const f = openAiFields({ model: B.OPENAI_MODELS[0], voice: B.OPENAI_VOICES[0], ...b }, { requireKey: true });
     if (f.error) return res.status(400).json({ error: f.error });
     extra = { apiKey: f.api_key, model: f.model, voice: f.voice, instructions: f.instructions || null };
+  } else if (provider === 'google') {
+    const f = googleFields({ model: B.GOOGLE_MODELS[0], voice: B.GOOGLE_VOICES[0], location: B.GOOGLE_LOCATIONS[0], ...b }, { requireKey: true });
+    if (f.error) return res.status(400).json({ error: f.error });
+    extra = { credentials: f.credentials, location: f.location, model: f.model, voice: f.voice, instructions: f.instructions || null };
   }
   const id = B.createBot({ name, orgId, createdBy: req.user.id, provider, ...extra });
   audit(req.user, 'bot-create', { id, name, orgId, provider }, req.ip, orgId);
@@ -149,12 +182,12 @@ router.patch('/bots/:id', H.auth, async (req, res) => {
     if (!b.enabled) B.dropSession(bot.user_id);
   }
   if (b.replyText !== undefined) db.prepare('UPDATE bots SET reply_text = ? WHERE user_id = ?').run(b.replyText ? 1 : 0, bot.user_id);
-  if (bot.provider === 'openai') {
-    const f = openAiFields(b, { requireKey: false });
+  if (bot.provider === 'openai' || bot.provider === 'google') {
+    const f = bot.provider === 'openai' ? openAiFields(b, { requireKey: false }) : googleFields(b, { requireKey: false });
     if (f.error) return res.status(400).json({ error: f.error });
     for (const [col, val] of Object.entries(f)) db.prepare(`UPDATE bots SET ${col} = ? WHERE user_id = ?`).run(val, bot.user_id);
     if (Object.keys(f).length) B.dropSession(bot.user_id); // ค่าตั้งใหม่มีผลกับการเชื่อมต่อครั้งถัดไป (บอทเริ่มบทสนทนาใหม่)
-    if (f.api_key) await B.checkActivation(bot.user_id);
+    if (f.api_key || f.credentials) await B.checkActivation(bot.user_id);
   }
   audit(req.user, 'bot-update', { id: bot.user_id, ...safeBody(b) }, req.ip, bot.org_id);
   refresh(bot.user_id);

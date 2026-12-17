@@ -1,13 +1,26 @@
-// หน้าจัดการบอท — บอทโต้ตอบด้วยเสียง (OpenAI Realtime แบบคุยกับ ChatGPT หรือ Xiaozhi) ที่เพิ่มลงช่องได้
+// หน้าจัดการบอท — บอทโต้ตอบด้วยเสียง (OpenAI Realtime, Google Gemini Live หรือ Xiaozhi) ที่เพิ่มลงช่องได้
 import React, { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { BotIcon, PlayIcon, PlusIcon, RefreshCwIcon, SearchCheckIcon, Trash2Icon, XIcon } from 'lucide-react';
+import { BotIcon, PlayIcon, PlusIcon, RefreshCwIcon, SearchCheckIcon, Trash2Icon, UploadIcon, XIcon } from 'lucide-react';
 import { api, Bot, isSuper, Org } from '../lib/api';
 import { store, useStore } from '../lib/store';
 import AvatarEditor from '../components/AvatarEditor';
 import { Badge, btnGhost, btnPrimary, card, inputCls, PageHeader, timeAgo, Toggle } from '../components/ui';
 
 interface OpenAiOptions { models: string[]; voices: string[]; defaultInstructions: string }
+interface GoogleOptions { models: string[]; voices: string[]; locations: string[] }
+const PROVIDER_LABEL: Record<Bot['provider'], string> = { openai: 'OpenAI', google: 'Google Gemini', xiaozhi: 'Xiaozhi' };
+
+// อ่านไฟล์ service account .json ในเบราว์เซอร์ แล้วตรวจคร่าวๆ ก่อนส่ง
+async function readServiceAccount(file: File): Promise<{ text: string; project: string; email: string }> {
+  if (file.size > 20000) throw new Error('ไฟล์ใหญ่เกินไป — ไม่น่าใช่ไฟล์ service account');
+  const text = await file.text();
+  let j: any;
+  try { j = JSON.parse(text); } catch { throw new Error('ไฟล์ .json อ่านไม่ได้'); }
+  if (j?.type !== 'service_account' || !j.private_key || !j.client_email) throw new Error('ไม่ใช่ไฟล์ service account ของ Google Cloud');
+  return { text, project: j.project_id, email: j.client_email };
+}
+
 interface KeyModels { models: string[]; recommended: string | null; total: number }
 interface TestResult { audio: string; transcript: string; connectMs: number; firstAudioMs: number; durationMs: number; model: string | null; voice: string | null }
 
@@ -66,6 +79,9 @@ const Bots: React.FC = () => {
   const [model, setModel] = useState('');
   const [voice, setVoice] = useState('');
   const [openai, setOpenai] = useState<OpenAiOptions>({ models: [], voices: [], defaultInstructions: '' });
+  const [google, setGoogle] = useState<GoogleOptions>({ models: [], voices: [], locations: [] });
+  const [sa, setSa] = useState<{ text: string; project: string; email: string } | null>(null); // ไฟล์ .json ที่เลือกในฟอร์มสร้าง
+  const [location, setLocation] = useState('');
   const [keyModels, setKeyModels] = useState<KeyModels | null>(null); // รุ่นที่ key ในฟอร์มสร้างใช้ได้
   const [checking, setChecking] = useState(false);
 
@@ -85,7 +101,7 @@ const Bots: React.FC = () => {
   const superUser = isSuper(me);
 
   const load = useCallback(() => {
-    api.get<{ bots: Bot[]; openai: OpenAiOptions }>('/api/bots').then((r) => { setBots(r.bots); setOpenai(r.openai); }).catch((e) => store.toast(e.message, 'error'));
+    api.get<{ bots: Bot[]; openai: OpenAiOptions; google: GoogleOptions }>('/api/bots').then((r) => { setBots(r.bots); setOpenai(r.openai); setGoogle(r.google); }).catch((e) => store.toast(e.message, 'error'));
   }, []);
   useEffect(load, [load, channels]);
   useEffect(() => {
@@ -119,11 +135,13 @@ const Bots: React.FC = () => {
     if (!name.trim()) return;
     setBusy(true);
     await act(async () => {
-      const extra = provider === 'openai' ? { apiKey, model: model || undefined, voice: voice || undefined } : {};
+      const extra = provider === 'openai' ? { apiKey, model: model || undefined, voice: voice || undefined }
+        : provider === 'google' ? { credentials: sa?.text, location: location || undefined, model: model || undefined, voice: voice || undefined } : {};
       const r = await api.post<{ bot: Bot }>('/api/bots', { name, provider, orgId: orgId ? Number(orgId) : undefined, ...extra });
       setName('');
       setApiKey('');
-      store.toast(provider === 'xiaozhi' ? 'สร้างบอทแล้ว — นำรหัส 6 หลักไปกรอกที่ xiaozhi.me' : r.bot.activated ? 'สร้างบอทแล้ว — เพิ่มลงช่องได้เลย' : 'สร้างบอทแล้ว แต่ API key ยังใช้ไม่ได้', r.bot.activated || provider === 'xiaozhi' ? 'info' : 'error');
+      setSa(null);
+      store.toast(provider === 'xiaozhi' ? 'สร้างบอทแล้ว — นำรหัส 6 หลักไปกรอกที่ xiaozhi.me' : r.bot.activated ? 'สร้างบอทแล้ว — กด “ทดสอบเสียง” แล้วเพิ่มลงช่องได้เลย' : provider === 'google' ? 'สร้างบอทแล้ว แต่ไฟล์ .json ยังใช้ไม่ได้' : 'สร้างบอทแล้ว แต่ API key ยังใช้ไม่ได้', r.bot.activated || provider === 'xiaozhi' ? 'info' : 'error');
     });
     setBusy(false);
   };
@@ -142,6 +160,7 @@ const Bots: React.FC = () => {
           <p className="font-semibold flex items-center gap-2"><BotIcon className="w-4 h-4" /> วิธีใช้</p>
           <ul className="list-disc pl-5 space-y-1 text-slate-600 dark:text-slate-300">
             <li><b>OpenAI (คุยเสียงแบบ ChatGPT)</b> — ใส่ API key จาก <a href="https://platform.openai.com/api-keys" target="_blank" rel="noreferrer" className="text-emerald-600 underline">platform.openai.com</a> (คิดเงินตามการใช้งาน แยกจากค่าสมาชิก ChatGPT) แล้วตั้งบุคลิกของบอทได้ที่นี่</li>
+            <li><b>Google Gemini (เสียงไทยธรรมชาติ)</b> — อัปโหลดไฟล์ <b>service account .json</b> จาก Google Cloud (โปรเจกต์ต้องเปิด Vertex AI API และ service account ต้องมี role “Vertex AI User”) คิดเงินที่บัญชี Google Cloud ตามการใช้งาน</li>
             <li><b>Xiaozhi</b> — ระบบออกรหัส 6 หลัก นำไปกรอกที่ <a href="https://xiaozhi.me/console/agents" target="_blank" rel="noreferrer" className="text-emerald-600 underline">xiaozhi.me</a> (Add Device) เพื่อผูกกับ agent</li>
             <li>เมื่อสถานะขึ้น “พร้อมใช้งาน” ให้เพิ่มบอทลงช่อง — บอทจะฟังทุกครั้งที่มีคนกดพูดในช่อง แล้วตอบกลับเป็นเสียง</li>
           </ul>
@@ -150,8 +169,9 @@ const Bots: React.FC = () => {
 
         <form onSubmit={create} className={`${card} p-4 space-y-2`}>
           <div className="flex flex-wrap gap-2">
-            <select value={provider} onChange={(e) => setProvider(e.target.value as Bot['provider'])} className={`${inputCls} w-auto`} aria-label="ชนิดบอท">
+            <select value={provider} onChange={(e) => { setProvider(e.target.value as Bot['provider']); setModel(''); setVoice(''); }} className={`${inputCls} w-auto`} aria-label="ชนิดบอท">
               <option value="openai">OpenAI (แบบ ChatGPT)</option>
+              <option value="google">Google Gemini (เสียงไทย)</option>
               <option value="xiaozhi">Xiaozhi</option>
             </select>
             <input value={name} onChange={(e) => setName(e.target.value)} maxLength={40} placeholder="ชื่อบอท เช่น Javis" className={`${inputCls} flex-1 min-w-[10rem]`} aria-label="ชื่อบอท" />
@@ -176,6 +196,35 @@ const Bots: React.FC = () => {
               </select>
             </div>
           )}
+          {provider === 'google' && (
+            <>
+              <div className="flex flex-wrap items-center gap-2">
+                <label className={`${btnGhost} cursor-pointer`}>
+                  <UploadIcon className="w-4 h-4" /> {sa ? 'เปลี่ยนไฟล์ .json' : 'เลือกไฟล์ service account .json'}
+                  <input
+                    type="file"
+                    accept=".json,application/json"
+                    hidden
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      e.target.value = '';
+                      if (f) readServiceAccount(f).then(setSa).catch((err) => { setSa(null); store.toast(err.message, 'error'); });
+                    }}
+                  />
+                </label>
+                <select value={location} onChange={(e) => setLocation(e.target.value)} className={`${inputCls} w-auto`} aria-label="location">
+                  {google.locations.map((l) => <option key={l} value={l}>{l}</option>)}
+                </select>
+                <select value={model} onChange={(e) => setModel(e.target.value)} className={`${inputCls} w-auto`} aria-label="รุ่น">
+                  {google.models.map((m) => <option key={m} value={m}>{m}</option>)}
+                </select>
+                <select value={voice} onChange={(e) => setVoice(e.target.value)} className={`${inputCls} w-auto`} aria-label="เสียง">
+                  {google.voices.map((v) => <option key={v} value={v}>เสียง {v}</option>)}
+                </select>
+              </div>
+              <p className="text-xs text-slate-500">{sa ? `✓ โปรเจกต์ ${sa.project} · ${sa.email}` : 'ไฟล์ .json ถูกเก็บในระบบและไม่แสดงกลับออกมาอีก — สร้างบอทแล้วกด “ทดสอบเสียง” เพื่อเช็คสิทธิ์และฟังเสียงไทย'}</p>
+            </>
+          )}
           {provider === 'openai' && (
             <p className="text-xs text-slate-500">
               {keyModels
@@ -183,7 +232,7 @@ const Bots: React.FC = () => {
                 : 'กด “ตรวจ key / รุ่นที่ใช้ได้” เพื่อดูว่า key นี้ใช้รุ่นไหนได้บ้างก่อนสร้าง'}
             </p>
           )}
-          <button className={btnPrimary} disabled={busy || !name.trim() || (provider === 'openai' && !apiKey.trim())}><PlusIcon className="w-4 h-4" /> {busy ? 'กำลังสร้าง...' : 'สร้างบอท'}</button>
+          <button className={btnPrimary} disabled={busy || !name.trim() || (provider === 'openai' && !apiKey.trim()) || (provider === 'google' && !sa)}><PlusIcon className="w-4 h-4" /> {busy ? 'กำลังสร้าง...' : 'สร้างบอท'}</button>
         </form>
 
         {bots === null && <p className="text-center text-slate-400 text-sm">กำลังโหลด...</p>}
@@ -212,8 +261,8 @@ const Bots: React.FC = () => {
                     className="w-full bg-transparent font-semibold text-lg focus:outline-none focus:ring-2 focus:ring-emerald-500 rounded px-1 -mx-1"
                   />
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <Badge tone="sky">{b.provider === 'openai' ? 'OpenAI' : 'Xiaozhi'}</Badge>
-                    {!b.enabled ? <Badge>ปิดอยู่</Badge> : b.activated ? <Badge tone="green">พร้อมใช้งาน</Badge> : <Badge tone="amber">{b.provider === 'openai' ? 'API key ใช้ไม่ได้' : 'รอผูกกับ Xiaozhi'}</Badge>}
+                    <Badge tone="sky">{PROVIDER_LABEL[b.provider]}</Badge>
+                    {!b.enabled ? <Badge>ปิดอยู่</Badge> : b.activated ? <Badge tone="green">พร้อมใช้งาน</Badge> : <Badge tone="amber">{b.provider === 'openai' ? 'API key ใช้ไม่ได้' : b.provider === 'google' ? 'ไฟล์ .json ใช้ไม่ได้' : 'รอผูกกับ Xiaozhi'}</Badge>}
                     {b.busy && <Badge tone="sky">กำลังสนทนา</Badge>}
                     <Badge>{b.botOrgId ? `องค์กร ${b.botOrgName}` : 'ส่วนกลาง'}</Badge>
                     {b.lastActive && <span className="text-xs text-slate-500">ตอบล่าสุด {timeAgo(b.lastActive)}</span>}
@@ -229,6 +278,7 @@ const Bots: React.FC = () => {
               </div>
 
               {b.provider === 'openai' && <OpenAiSettings bot={b} options={openai} onSave={(body, ok) => act(() => api.patch(`/api/bots/${b.id}`, body), ok)} />}
+              {b.provider === 'google' && <GoogleSettings bot={b} options={google} placeholder={openai.defaultInstructions} onSave={(body, ok) => act(() => api.patch(`/api/bots/${b.id}`, body), ok)} />}
               {b.provider === 'xiaozhi' && !b.activated && (
                 <div className="rounded-xl border border-amber-300 bg-amber-50 dark:bg-amber-500/10 p-3 flex flex-wrap items-center gap-3">
                   <div className="flex-1 min-w-[12rem]">
@@ -331,6 +381,54 @@ const OpenAiSettings: React.FC<{ bot: Bot; options: OpenAiOptions; onSave: (body
         <button className={btnGhost} disabled={instructions === bot.instructions} onClick={() => onSave({ instructions }, 'บันทึกบุคลิกแล้ว — มีผลกับบทสนทนาถัดไป')}>บันทึกบุคลิก</button>
         <input type="password" autoComplete="off" value={key} onChange={(e) => setKey(e.target.value)} placeholder={bot.hasKey ? 'เปลี่ยน API key (sk-...)' : 'ใส่ API key (sk-...)'} className={`${inputCls} flex-1 min-w-[12rem] font-mono`} aria-label="API key ใหม่" />
         <button className={btnGhost} disabled={!key.trim()} onClick={() => { onSave({ apiKey: key }, 'บันทึก API key แล้ว'); setKey(''); }}>บันทึก key</button>
+      </div>
+    </div>
+  );
+};
+
+// ค่าตั้งของบอท Google Gemini: location, รุ่น, เสียง, บุคลิก, เปลี่ยนไฟล์ .json
+const GoogleSettings: React.FC<{ bot: Bot; options: GoogleOptions; placeholder: string; onSave: (body: object, ok: string) => void }> = ({ bot, options, placeholder, onSave }) => {
+  const [instructions, setInstructions] = useState(bot.instructions);
+  useEffect(() => setInstructions(bot.instructions), [bot.instructions]);
+  const withCurrent = (list: string[], cur: string | null) => (cur && !list.includes(cur) ? [cur, ...list] : list);
+  return (
+    <div className="space-y-2">
+      <p className="text-xs text-slate-500">โปรเจกต์ {bot.project || '—'} · {bot.clientEmail || '—'}</p>
+      <div className="flex flex-wrap gap-2">
+        <select value={bot.location || ''} onChange={(e) => onSave({ location: e.target.value }, 'เปลี่ยน location แล้ว')} className={`${inputCls} w-auto`} aria-label="location">
+          {withCurrent(options.locations, bot.location).map((l) => <option key={l} value={l}>{l}</option>)}
+        </select>
+        <select value={bot.model || ''} onChange={(e) => onSave({ model: e.target.value }, 'เปลี่ยนรุ่นแล้ว')} className={`${inputCls} w-auto`} aria-label="รุ่น">
+          {withCurrent(options.models, bot.model).map((m) => <option key={m} value={m}>{m}</option>)}
+        </select>
+        <select value={bot.voice || ''} onChange={(e) => onSave({ voice: e.target.value }, 'เปลี่ยนเสียงแล้ว — กดทดสอบเสียงเพื่อฟัง')} className={`${inputCls} w-auto`} aria-label="เสียง">
+          {options.voices.map((v) => <option key={v} value={v}>เสียง {v}</option>)}
+        </select>
+      </div>
+      <textarea
+        value={instructions}
+        onChange={(e) => setInstructions(e.target.value)}
+        maxLength={4000}
+        rows={4}
+        placeholder={`บุคลิก/คำสั่งของบอท (เว้นว่าง = ค่าเริ่มต้น)\n${placeholder}`}
+        className={inputCls}
+        aria-label="บุคลิกและคำสั่งของบอท"
+      />
+      <div className="flex flex-wrap gap-2">
+        <button className={btnGhost} disabled={instructions === bot.instructions} onClick={() => onSave({ instructions }, 'บันทึกบุคลิกแล้ว — มีผลกับบทสนทนาถัดไป')}>บันทึกบุคลิก</button>
+        <label className={`${btnGhost} cursor-pointer`}>
+          <UploadIcon className="w-4 h-4" /> เปลี่ยนไฟล์ .json
+          <input
+            type="file"
+            accept=".json,application/json"
+            hidden
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              e.target.value = '';
+              if (f) readServiceAccount(f).then((r) => onSave({ credentials: r.text }, 'บันทึกไฟล์ .json แล้ว')).catch((err) => store.toast(err.message, 'error'));
+            }}
+          />
+        </label>
       </div>
     </div>
   );
