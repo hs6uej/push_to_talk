@@ -1,4 +1,4 @@
-// routes/bots.js — จัดการบอท Xiaozhi: Super admin (บอทส่วนกลาง/ทุกองค์กร) และแอดมินองค์กร (บอทขององค์กรตัวเอง)
+// routes/bots.js — จัดการบอทโต้ตอบ (OpenAI Realtime / Xiaozhi): Super admin (บอทส่วนกลาง/ทุกองค์กร) และแอดมินองค์กร (บอทขององค์กรตัวเอง)
 const express = require('express');
 const { db, audit } = require('../db');
 const A = require('../access');
@@ -20,6 +20,29 @@ function loadBot(req, res) {
   return bot;
 }
 
+// ค่าตั้งของบอท OpenAI จาก body — คืน { error } ถ้าไม่ถูกต้อง
+const validKey = (k) => typeof k === 'string' && /^[\w-]{20,300}$/.test(k.trim());
+function openAiFields(b, { requireKey }) {
+  const out = {};
+  if (b.apiKey !== undefined || requireKey) {
+    if (!validKey(b.apiKey)) return { error: 'API key ไม่ถูกต้อง (คัดลอกจาก platform.openai.com → API keys)' };
+    out.api_key = b.apiKey.trim();
+  }
+  if (b.model !== undefined) {
+    const model = H.cleanText(b.model, 60);
+    if (!/^[\w.-]+$/.test(model)) return { error: 'ชื่อรุ่นไม่ถูกต้อง' };
+    out.model = model;
+  }
+  if (b.voice !== undefined) {
+    if (!B.OPENAI_VOICES.includes(b.voice)) return { error: 'เสียงไม่ถูกต้อง' };
+    out.voice = b.voice;
+  }
+  if (b.instructions !== undefined) out.instructions = H.cleanText(b.instructions, 4000) || null;
+  return out;
+}
+// ไม่บันทึก API key ลง audit log
+const safeBody = ({ apiKey, ...rest }) => (apiKey === undefined ? rest : { ...rest, apiKey: '(เปลี่ยน)' });
+
 function refresh(userId) {
   rt.broadcastUser(userId);
   rt.broadcastPresence();
@@ -33,7 +56,7 @@ router.get('/bots', H.auth, (req, res) => {
   const rows = A.isSuper(req.user)
     ? db.prepare('SELECT * FROM bots ORDER BY created_at').all()
     : db.prepare('SELECT * FROM bots WHERE org_id = ? ORDER BY created_at').all(orgId);
-  res.json({ bots: rows.map(B.botDto) });
+  res.json({ bots: rows.map(B.botDto), openai: { models: B.OPENAI_MODELS, voices: B.OPENAI_VOICES, defaultInstructions: B.DEFAULT_INSTRUCTIONS } });
 });
 
 // บอทที่เพิ่มเข้าช่องนี้ได้ (ยังไม่ได้เป็นสมาชิก) — ใช้ในหน้าข้อมูลช่อง
@@ -60,13 +83,20 @@ router.post('/bots', H.auth, async (req, res) => {
     orgId = A.activeOrgId(req.user);
     if (!orgId || !A.isOrgAdmin(req.user, orgId)) return res.status(403).json({ error: 'สำหรับผู้ดูแลเท่านั้น' });
   }
-  const id = B.createBot({ name, orgId, createdBy: req.user.id });
-  audit(req.user, 'bot-create', { id, name, orgId }, req.ip, orgId);
-  await B.checkActivation(id); // ขอรหัสเปิดใช้งานจาก Xiaozhi
+  const provider = b.provider === 'openai' ? 'openai' : 'xiaozhi';
+  let extra = {};
+  if (provider === 'openai') {
+    const f = openAiFields({ model: B.OPENAI_MODELS[0], voice: B.OPENAI_VOICES[0], ...b }, { requireKey: true });
+    if (f.error) return res.status(400).json({ error: f.error });
+    extra = { apiKey: f.api_key, model: f.model, voice: f.voice, instructions: f.instructions || null };
+  }
+  const id = B.createBot({ name, orgId, createdBy: req.user.id, provider, ...extra });
+  audit(req.user, 'bot-create', { id, name, orgId, provider }, req.ip, orgId);
+  await B.checkActivation(id); // Xiaozhi: ขอรหัสเปิดใช้งาน, OpenAI: ตรวจ API key
   res.json({ bot: B.botDto(B.getBot(id)) });
 });
 
-router.patch('/bots/:id', H.auth, (req, res) => {
+router.patch('/bots/:id', H.auth, async (req, res) => {
   const bot = loadBot(req, res);
   if (!bot) return;
   const b = req.body || {};
@@ -80,7 +110,14 @@ router.patch('/bots/:id', H.auth, (req, res) => {
     if (!b.enabled) B.dropSession(bot.user_id);
   }
   if (b.replyText !== undefined) db.prepare('UPDATE bots SET reply_text = ? WHERE user_id = ?').run(b.replyText ? 1 : 0, bot.user_id);
-  audit(req.user, 'bot-update', { id: bot.user_id, ...b }, req.ip, bot.org_id);
+  if (bot.provider === 'openai') {
+    const f = openAiFields(b, { requireKey: false });
+    if (f.error) return res.status(400).json({ error: f.error });
+    for (const [col, val] of Object.entries(f)) db.prepare(`UPDATE bots SET ${col} = ? WHERE user_id = ?`).run(val, bot.user_id);
+    if (Object.keys(f).length) B.dropSession(bot.user_id); // ค่าตั้งใหม่มีผลกับการเชื่อมต่อครั้งถัดไป (บอทเริ่มบทสนทนาใหม่)
+    if (f.api_key) await B.checkActivation(bot.user_id);
+  }
+  audit(req.user, 'bot-update', { id: bot.user_id, ...safeBody(b) }, req.ip, bot.org_id);
   refresh(bot.user_id);
   res.json({ bot: B.botDto(B.getBot(bot.user_id)) });
 });
@@ -96,6 +133,7 @@ router.post('/bots/:id/check', H.auth, async (req, res) => {
 router.post('/bots/:id/reset', H.auth, async (req, res) => {
   const bot = loadBot(req, res);
   if (!bot) return;
+  if (bot.provider !== 'xiaozhi') return res.status(400).json({ error: 'ใช้ได้เฉพาะบอท Xiaozhi' });
   B.resetIdentity(bot.user_id);
   audit(req.user, 'bot-reset', { id: bot.user_id }, req.ip, bot.org_id);
   const fresh = await B.checkActivation(bot.user_id);

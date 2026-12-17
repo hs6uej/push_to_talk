@@ -88,7 +88,7 @@ const Settings: React.FC = () => {
                 <Link to="/org" className={linkRow}><Building2Icon className="w-5 h-5" /> <span className="flex-1">จัดการองค์กร</span><ChevronRightIcon className="w-4 h-4 text-slate-400" /></Link>
               )}
               {isOrgAdmin(currentUser) && (isSuper(currentUser) || currentUser.org?.status === 'active') && (
-                <Link to="/bots" className={linkRow}><BotIcon className="w-5 h-5" /> <span className="flex-1">บอทโต้ตอบ (Xiaozhi)</span><ChevronRightIcon className="w-4 h-4 text-slate-400" /></Link>
+                <Link to="/bots" className={linkRow}><BotIcon className="w-5 h-5" /> <span className="flex-1">บอทโต้ตอบ</span><ChevronRightIcon className="w-4 h-4 text-slate-400" /></Link>
               )}
               {staff && <Link to="/dispatch" className={linkRow}><HeadsetIcon className="w-5 h-5" /> <span className="flex-1">ศูนย์สั่งการ</span><ChevronRightIcon className="w-4 h-4 text-slate-400" /></Link>}
               {staff && <Link to="/vault" className={linkRow}><ArchiveIcon className="w-5 h-5" /> <span className="flex-1">คลังข้อความ</span><ChevronRightIcon className="w-4 h-4 text-slate-400" /></Link>}

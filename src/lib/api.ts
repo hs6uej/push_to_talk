@@ -73,8 +73,13 @@ export interface User {
   orgRole: OrgRole | null;
 }
 
-// บอท Xiaozhi (id = id ผู้ใช้ของบอท)
+// บอทโต้ตอบ: OpenAI Realtime หรือ Xiaozhi (id = id ผู้ใช้ของบอท)
 export interface Bot extends User {
+  provider: 'openai' | 'xiaozhi';
+  model: string | null;      // เฉพาะ OpenAI
+  voice: string | null;
+  instructions: string;
+  hasKey: boolean;
   botOrgId: number | null; // null = บอทส่วนกลาง
   botOrgName: string | null;
   activated: boolean;

@@ -182,7 +182,7 @@ const ChannelInfo: React.FC<{ channelId: number; onClose: () => void }> = ({ cha
           {canManage && !isDirect && bots.length > 0 && (
             <div className="flex gap-2 mb-3">
               <select value={addBot} onChange={(e) => setAddBot(e.target.value)} className={inputCls} aria-label="เลือกบอท">
-                <option value="">เพิ่มบอทโต้ตอบ (Xiaozhi)...</option>
+                <option value="">เพิ่มบอทโต้ตอบ...</option>
                 {bots.map((b) => <option key={b.id} value={b.id}>{b.displayName}</option>)}
               </select>
               <button
@@ -201,7 +201,7 @@ const ChannelInfo: React.FC<{ channelId: number; onClose: () => void }> = ({ cha
                 <Avatar clickable name={m.displayName} userId={m.id} src={m.avatar} size="sm" status={online[m.id] ?? null} />
                 <span className="flex-1 min-w-0">
                   <span className="block text-sm font-medium truncate">{m.displayName}{m.id === me?.id && ' (คุณ)'}</span>
-                  <span className="block text-xs text-slate-500">{m.isBot ? 'บอทโต้ตอบ (Xiaozhi)' : `@${m.username}`}</span>
+                  <span className="block text-xs text-slate-500">{m.isBot ? 'บอทโต้ตอบ' : `@${m.username}`}</span>
                 </span>
                 {m.isBot && <Badge tone="sky">บอท</Badge>}
                 {canManage && !isDirect && m.id !== me?.id && (m.memberRole !== 'owner' || isOwner) ? (

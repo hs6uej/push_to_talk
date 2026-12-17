@@ -1,6 +1,7 @@
-// bots.js — บอทโต้ตอบด้วยเสียงผ่าน Xiaozhi (xiaozhi.me)
-// บอทแต่ละตัว = "อุปกรณ์จำลอง" 1 เครื่องที่ผูกกับ agent ใน Xiaozhi Console ด้วยรหัสเปิดใช้งาน 6 หลัก
-// เมื่อมีคนพูด/พิมพ์ในช่องที่บอทเป็นสมาชิก: ส่งเสียง (Opus) ไปให้ Xiaozhi → รับเสียงตอบกลับมาพูดในช่อง
+// bots.js — บอทโต้ตอบด้วยเสียง มี 2 ชนิด (provider):
+//   openai  — OpenAI Realtime API (เสียง→เสียงโดยตรง แบบโหมดคุยเสียงของ ChatGPT) ใช้ API key
+//   xiaozhi — "อุปกรณ์จำลอง" ที่ผูกกับ agent ใน xiaozhi.me ด้วยรหัสเปิดใช้งาน 6 หลัก
+// เมื่อมีคนพูด/พิมพ์ในช่องที่บอทเป็นสมาชิก: ส่งเสียงไปให้ผู้ให้บริการ → รับเสียงตอบกลับมาพูดในช่อง
 const crypto = require('crypto');
 const WebSocket = require('ws');
 const OpusScript = require('opusscript');
@@ -13,9 +14,40 @@ const SAMPLE_RATE = 16000;
 const FRAME_MS = 60;
 const FRAME_SAMPLES = (SAMPLE_RATE * FRAME_MS) / 1000;
 const FRAME_BYTES = FRAME_SAMPLES * 2;
-const REPLY_TIMEOUT_MS = 30000;   // รอ Xiaozhi เริ่มตอบ
+const REPLY_TIMEOUT_MS = 30000;   // รอบอทเริ่มตอบ
 const ACQUIRE_TIMEOUT_MS = 20000; // รอช่องว่างเพื่อพูด
-const IDLE_CLOSE_MS = 120000;
+
+const OPENAI_WS_URL = process.env.OPENAI_REALTIME_URL || 'wss://api.openai.com/v1/realtime';
+const OPENAI_API_URL = process.env.OPENAI_API_URL || 'https://api.openai.com/v1';
+const OPENAI_MODELS = ['gpt-realtime-2.1', 'gpt-realtime-2.1-mini', 'gpt-realtime'];
+const OPENAI_VOICES = ['marin', 'cedar', 'alloy', 'ash', 'ballad', 'coral', 'echo', 'sage', 'shimmer', 'verse'];
+const OPENAI_RATE = 24000; // Realtime API รับ/ส่ง PCM16 ที่ 24 kHz เท่านั้น
+const DEFAULT_INSTRUCTIONS = 'คุณเป็นผู้ช่วยที่คุยด้วยเสียงในห้องวิทยุสื่อสารแบบกดเพื่อพูด ตอบเป็นภาษาไทยที่เป็นธรรมชาติเหมือนคนคุยกัน กระชับ ตรงประเด็น ถ้าไม่แน่ใจให้บอกตรงๆ ว่าไม่แน่ใจ ถ้าผู้ใช้พูดภาษาอื่นให้ตอบภาษานั้น';
+
+// แปลง sample rate แบบ linear interpolation (เก็บสถานะข้ามชิ้นเพื่อไม่ให้เสียงสะดุด)
+class Resampler {
+  constructor(from, to) {
+    this.step = from / to;
+    this.pos = 0;
+    this.prev = 0;
+  }
+  process(pcm) {
+    const n = pcm.length >> 1;
+    const out = Buffer.allocUnsafe(Math.ceil((n - this.pos) / this.step + 1) * 2);
+    let o = 0;
+    while (this.pos < n) {
+      const i = Math.floor(this.pos);
+      const a = i === 0 ? this.prev : pcm.readInt16LE((i - 1) * 2);
+      const b = pcm.readInt16LE(i * 2);
+      out.writeInt16LE(Math.round(a + (b - a) * (this.pos - i)), o);
+      o += 2;
+      this.pos += this.step;
+    }
+    this.pos -= n;
+    if (n) this.prev = pcm.readInt16LE((n - 1) * 2);
+    return out.subarray(0, o);
+  }
+}
 
 const getBot = (userId) => db.prepare('SELECT * FROM bots WHERE user_id = ?').get(userId);
 const setError = (userId, err) => db.prepare('UPDATE bots SET last_error = ? WHERE user_id = ?').run(err ? String(err).slice(0, 300) : null, userId);
@@ -30,6 +62,7 @@ function newIdentity() {
 async function checkActivation(userId) {
   const bot = getBot(userId);
   if (!bot) return null;
+  if (bot.provider === 'openai') return checkOpenAiKey(bot);
   try {
     const res = await fetch(OTA_URL, {
       method: 'POST',
@@ -61,17 +94,207 @@ async function checkActivation(userId) {
   return getBot(userId);
 }
 
-// ---------- เซสชันกับ Xiaozhi (1 บอท = 1 การสนทนาในเวลาเดียวกัน) ----------
+// OpenAI: บอท "พร้อมใช้งาน" เมื่อ API key ใช้ได้จริง
+async function checkOpenAiKey(bot) {
+  let ok = false;
+  let error = null;
+  try {
+    if (!bot.api_key) throw new Error('ยังไม่ได้ใส่ API key');
+    const res = await fetch(`${OPENAI_API_URL}/models`, { headers: { Authorization: `Bearer ${bot.api_key}` }, signal: AbortSignal.timeout(15000) });
+    if (res.status === 401) throw new Error('API key ไม่ถูกต้อง');
+    if (!res.ok) throw new Error(`OpenAI ตอบ HTTP ${res.status}`);
+    ok = true;
+  } catch (e) {
+    error = `ตรวจ API key ไม่ผ่าน: ${e.message}`;
+  }
+  db.prepare('UPDATE bots SET activated = ?, last_error = ? WHERE user_id = ?').run(ok ? 1 : 0, error, bot.user_id);
+  if (!!bot.activated !== ok) {
+    rt.broadcastPresence();
+    rt.scheduleChannels();
+  }
+  return getBot(bot.user_id);
+}
+
+// ---------- เซสชันกับผู้ให้บริการ (1 บอท = 1 การสนทนาในเวลาเดียวกัน) ----------
 const sessions = new Map(); // userId -> Session
 
-class Session {
+// ส่วนกลาง: รอบสนทนา (turn), คิวเสียงขาเข้า, ขอคิวพูดในช่อง — คลาสลูกทำเฉพาะการคุยกับผู้ให้บริการ
+// คลาสลูกต้องมี: connect(), pListenStart(), pAudio(pcm16k), pListenStop(), pText(text, speaker), pAbort()
+// และเรียก replyStarted() / replyAudio(pcm16k) / replyText(text) / replyDone() / userTranscript(text) เมื่อมีคำตอบ
+class BaseSession {
   constructor(userId) {
     this.userId = userId;
     this.ws = null;
     this.ready = null;
-    this.sessionId = null;
     this.turn = null;
     this.idleTimer = null;
+    this.idleCloseMs = 120000;
+  }
+
+  sendJson(obj) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(obj));
+  }
+
+  touchIdle() {
+    clearTimeout(this.idleTimer);
+    this.idleTimer = setTimeout(() => { if (!this.turn && this.ws) this.ws.close(); }, this.idleCloseMs);
+  }
+
+  newTurn(channelId) {
+    this.turn = {
+      channelId, listening: false, started: null, inQueue: [], userMessageId: null,
+      accepting: false, texts: [], pending: [], handle: null, ttsDone: false, acquireSince: 0, acquireTimer: null, replyTimer: null,
+    };
+    return this.turn;
+  }
+
+  // จบรอบสนทนา; abort = บอกผู้ให้บริการให้หยุดพูด/หยุดคิด
+  endTurn(abort) {
+    const turn = this.turn;
+    if (!turn) return;
+    this.turn = null;
+    clearTimeout(turn.acquireTimer);
+    clearTimeout(turn.replyTimer);
+    if (turn.handle && !turn.handle.closed) turn.handle.end({ transcript: turn.texts.join(' ') });
+    if (abort) this.pAbort();
+    this.touchIdle();
+  }
+
+  waitReply(turn) {
+    clearTimeout(turn.replyTimer);
+    turn.replyTimer = setTimeout(() => { if (this.turn === turn && !turn.accepting) this.endTurn(true); }, REPLY_TIMEOUT_MS);
+  }
+
+  // ----- ขาเข้า: เสียง/ข้อความของคนในช่อง → ผู้ให้บริการ -----
+  startVoice(channelId) {
+    if (this.turn) {
+      if (this.turn.channelId !== channelId) return false; // กำลังคุยอยู่ช่องอื่น
+      this.endTurn(true);
+    }
+    const turn = this.newTurn(channelId);
+    turn.listening = true;
+    turn.started = this.connect().then(() => {
+      if (this.turn !== turn) return false;
+      this.pListenStart();
+      return true;
+    });
+    turn.started.then((ok) => ok && this.flush(turn), () => { if (this.turn === turn) this.endTurn(false); });
+    return true;
+  }
+
+  flush(turn) {
+    if (this.turn !== turn || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    for (const pcm of turn.inQueue) this.pAudio(pcm);
+    turn.inQueue = [];
+  }
+
+  audio(pcm) {
+    const turn = this.turn;
+    if (!turn || !turn.listening) return;
+    turn.inQueue.push(pcm);
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) turn.started.then((ok) => ok && this.flush(turn), () => {});
+  }
+
+  stopVoice(message) {
+    const turn = this.turn;
+    if (!turn || !turn.listening) return;
+    turn.listening = false;
+    if (!message) return this.endTurn(true); // พูดสั้นเกินไป ไม่ถือเป็นข้อความ
+    turn.userMessageId = message.id;
+    turn.started.then((ok) => {
+      if (!ok || this.turn !== turn) return;
+      this.flush(turn);
+      this.pListenStop();
+      this.waitReply(turn);
+    }, () => {});
+  }
+
+  sendText(channelId, text, speaker) {
+    if (this.turn) return false;
+    const turn = this.newTurn(channelId);
+    this.connect().then(() => {
+      if (this.turn !== turn) return;
+      this.pText(text, speaker);
+      this.waitReply(turn);
+    }, () => { if (this.turn === turn) this.endTurn(false); });
+    return true;
+  }
+
+  // ----- ขาออก: คำตอบ → พูดในช่อง -----
+  userTranscript(text, messageId) {
+    const id = messageId || (this.turn && this.turn.userMessageId);
+    if (id && text) rt.setTranscript(id, String(text).slice(0, 4000), true); // เติมคำถอดเสียงให้ข้อความของคนพูด (ถ้ายังไม่มี)
+  }
+
+  replyStarted() {
+    const turn = this.turn;
+    if (!turn || turn.listening) return false;
+    turn.accepting = true;
+    clearTimeout(turn.replyTimer);
+    return true;
+  }
+
+  replyText(text) {
+    if (this.turn && this.turn.accepting && text) this.turn.texts.push(String(text));
+  }
+
+  replyDone() {
+    const turn = this.turn;
+    if (!turn || !turn.accepting) return;
+    turn.ttsDone = true;
+    if (turn.handle) turn.handle.end({ transcript: turn.texts.join(' ') });
+    else if (!turn.pending.length) this.endTurn(false); // ไม่มีเสียงตอบ
+  }
+
+  replyAudio(pcm) {
+    const turn = this.turn;
+    if (!turn || !turn.accepting || turn.listening || !pcm.length) return;
+    if (turn.handle) return turn.handle.push(pcm);
+    turn.pending.push(pcm);
+    if (!turn.acquireSince) {
+      turn.acquireSince = Date.now();
+      this.acquire(turn);
+    }
+  }
+
+  // ขอคิวพูดในช่อง — ถ้ามีคนพูดอยู่ให้รอจนว่าง
+  acquire(turn) {
+    if (this.turn !== turn) return;
+    const user = A.getUser(this.userId);
+    const handle = user && rt.beginServerTalk(turn.channelId, user, {
+      onClosed: (message, finished) => {
+        if (this.turn !== turn) return;
+        this.turn = null;
+        clearTimeout(turn.replyTimer);
+        if (!finished) this.pAbort(); // ถูกคนแทรก/ถูกตัด
+        db.prepare('UPDATE bots SET last_active = ? WHERE user_id = ?').run(Date.now(), this.userId);
+        this.touchIdle();
+      },
+    });
+    if (handle) {
+      turn.handle = handle;
+      turn.pending.forEach((p) => handle.push(p));
+      turn.pending = [];
+      if (turn.ttsDone) handle.end({ transcript: turn.texts.join(' ') });
+      return;
+    }
+    if (!user || Date.now() - turn.acquireSince > ACQUIRE_TIMEOUT_MS) return this.endTurn(true);
+    turn.acquireTimer = setTimeout(() => this.acquire(turn), 250);
+  }
+
+  destroy() {
+    this.endTurn(false);
+    clearTimeout(this.idleTimer);
+    if (this.ws) this.ws.close();
+  }
+}
+
+// ---------- Xiaozhi ----------
+class XiaozhiSession extends BaseSession {
+  constructor(userId) {
+    super(userId);
+    this.sessionId = null;
+    this.buf = Buffer.alloc(0);
     this.enc = new OpusScript(SAMPLE_RATE, 1, OpusScript.Application.VOIP);
     this.dec = new OpusScript(SAMPLE_RATE, 1, OpusScript.Application.VOIP); // ถอดเป็น 16 kHz ได้เลยแม้ต้นทางเป็น 24 kHz
   }
@@ -118,174 +341,214 @@ class Session {
   }
 
   send(obj) {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify({ session_id: this.sessionId, ...obj }));
+    this.sendJson({ session_id: this.sessionId, ...obj });
   }
 
-  touchIdle() {
-    clearTimeout(this.idleTimer);
-    this.idleTimer = setTimeout(() => { if (!this.turn && this.ws) this.ws.close(); }, IDLE_CLOSE_MS);
+  pListenStart() {
+    this.buf = Buffer.alloc(0);
+    this.send({ type: 'listen', state: 'start', mode: 'manual' });
   }
 
-  newTurn(channelId) {
-    this.turn = {
-      channelId, listening: false, started: null, buf: Buffer.alloc(0), out: [], userMessageId: null,
-      accepting: false, texts: [], pending: [], handle: null, ttsDone: false, acquireSince: 0, acquireTimer: null, replyTimer: null,
-    };
-    return this.turn;
+  sendFrame(frame) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(Buffer.from(this.enc.encode(frame, FRAME_SAMPLES)), { binary: true });
   }
 
-  // จบรอบสนทนา; abort = บอก Xiaozhi ให้หยุดพูด/หยุดคิด
-  endTurn(abort) {
-    const turn = this.turn;
-    if (!turn) return;
-    this.turn = null;
-    clearTimeout(turn.acquireTimer);
-    clearTimeout(turn.replyTimer);
-    if (turn.handle && !turn.handle.closed) turn.handle.end({ transcript: turn.texts.join(' ') });
-    if (abort) this.send({ type: 'abort' });
-    this.touchIdle();
-  }
-
-  waitReply(turn) {
-    clearTimeout(turn.replyTimer);
-    turn.replyTimer = setTimeout(() => { if (this.turn === turn && !turn.accepting) this.endTurn(true); }, REPLY_TIMEOUT_MS);
-  }
-
-  // ----- ขาเข้า: เสียงของคนในช่อง → Xiaozhi -----
-  startVoice(channelId) {
-    if (this.turn) {
-      if (this.turn.channelId !== channelId) return false; // กำลังคุยอยู่ช่องอื่น
-      this.endTurn(true);
-    }
-    const turn = this.newTurn(channelId);
-    turn.listening = true;
-    turn.started = this.connect().then(() => {
-      if (this.turn !== turn) return false;
-      this.send({ type: 'listen', state: 'start', mode: 'manual' });
-      return true;
-    });
-    turn.started.then((ok) => ok && this.flush(turn), () => { if (this.turn === turn) this.endTurn(false); });
-    return true;
-  }
-
-  flush(turn) {
-    if (this.turn !== turn || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-    for (const packet of turn.out) this.ws.send(packet, { binary: true });
-    turn.out = [];
-  }
-
-  audio(pcm) {
-    const turn = this.turn;
-    if (!turn || !turn.listening) return;
-    turn.buf = turn.buf.length ? Buffer.concat([turn.buf, pcm]) : pcm;
+  pAudio(pcm) {
+    this.buf = this.buf.length ? Buffer.concat([this.buf, pcm]) : pcm;
     let off = 0;
-    while (turn.buf.length - off >= FRAME_BYTES) {
-      turn.out.push(Buffer.from(this.enc.encode(turn.buf.subarray(off, off + FRAME_BYTES), FRAME_SAMPLES)));
-      off += FRAME_BYTES;
-    }
-    turn.buf = turn.buf.subarray(off);
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) turn.started.then((ok) => ok && this.flush(turn), () => {});
+    for (; this.buf.length - off >= FRAME_BYTES; off += FRAME_BYTES) this.sendFrame(this.buf.subarray(off, off + FRAME_BYTES));
+    this.buf = this.buf.subarray(off);
   }
 
-  stopVoice(message) {
-    const turn = this.turn;
-    if (!turn || !turn.listening) return;
-    turn.listening = false;
-    if (!message) return this.endTurn(true); // พูดสั้นเกินไป ไม่ถือเป็นข้อความ
-    if (turn.buf.length) {
+  pListenStop() {
+    if (this.buf.length) {
       const last = Buffer.alloc(FRAME_BYTES);
-      turn.buf.copy(last);
-      turn.out.push(Buffer.from(this.enc.encode(last, FRAME_SAMPLES)));
-      turn.buf = Buffer.alloc(0);
+      this.buf.copy(last);
+      this.sendFrame(last);
+      this.buf = Buffer.alloc(0);
     }
-    turn.userMessageId = message.id;
-    turn.started.then((ok) => {
-      if (!ok || this.turn !== turn) return;
-      this.flush(turn);
-      this.send({ type: 'listen', state: 'stop' });
-      this.waitReply(turn);
-    }, () => {});
+    this.send({ type: 'listen', state: 'stop' });
   }
 
-  sendText(channelId, text) {
-    if (this.turn) return false;
-    const turn = this.newTurn(channelId);
-    this.connect().then(() => {
-      if (this.turn !== turn) return;
-      this.send({ type: 'listen', state: 'detect', text });
-      this.waitReply(turn);
-    }, () => { if (this.turn === turn) this.endTurn(false); });
-    return true;
+  pText(text) {
+    this.send({ type: 'listen', state: 'detect', text });
   }
 
-  // ----- ขาออก: คำตอบจาก Xiaozhi → พูดในช่อง -----
+  pAbort() {
+    this.send({ type: 'abort' });
+  }
+
   onEvent(m) {
-    const turn = this.turn;
-    if (!turn) return;
-    if (m.type === 'stt' && m.text && turn.userMessageId) {
-      rt.setTranscript(turn.userMessageId, String(m.text).slice(0, 4000), true); // เติมคำถอดเสียงให้ข้อความของคนพูด (ถ้ายังไม่มี)
-    } else if (m.type === 'tts') {
-      if (m.state === 'start') {
-        turn.accepting = true;
-        clearTimeout(turn.replyTimer);
-      } else if (m.state === 'sentence_start' && m.text) {
-        turn.texts.push(String(m.text));
-      } else if (m.state === 'stop' && turn.accepting) {
-        turn.ttsDone = true;
-        if (turn.handle) turn.handle.end({ transcript: turn.texts.join(' ') });
-        else if (!turn.pending.length) this.endTurn(false); // ไม่มีเสียงตอบ
-      }
+    if (m.type === 'stt') this.userTranscript(m.text);
+    else if (m.type === 'tts') {
+      if (m.state === 'start') this.replyStarted();
+      else if (m.state === 'sentence_start') this.replyText(m.text);
+      else if (m.state === 'stop') this.replyDone();
     }
   }
 
   onAudio(data) {
-    const turn = this.turn;
-    if (!turn || !turn.accepting || turn.listening) return;
-    let pcm;
-    try { pcm = Buffer.from(this.dec.decode(Buffer.from(data))); } catch { return; }
-    if (turn.handle) return turn.handle.push(pcm);
-    turn.pending.push(pcm);
-    if (!turn.acquireSince) {
-      turn.acquireSince = Date.now();
-      this.acquire(turn);
-    }
-  }
-
-  // ขอคิวพูดในช่อง — ถ้ามีคนพูดอยู่ให้รอจนว่าง
-  acquire(turn) {
-    if (this.turn !== turn) return;
-    const user = A.getUser(this.userId);
-    const handle = user && rt.beginServerTalk(turn.channelId, user, {
-      onClosed: (message, finished) => {
-        if (this.turn !== turn) return;
-        this.turn = null;
-        clearTimeout(turn.replyTimer);
-        if (!finished) this.send({ type: 'abort' }); // ถูกคนแทรก/ถูกตัด
-        db.prepare('UPDATE bots SET last_active = ? WHERE user_id = ?').run(Date.now(), this.userId);
-        this.touchIdle();
-      },
-    });
-    if (handle) {
-      turn.handle = handle;
-      turn.pending.forEach((p) => handle.push(p));
-      turn.pending = [];
-      if (turn.ttsDone) handle.end({ transcript: turn.texts.join(' ') });
-      return;
-    }
-    if (!user || Date.now() - turn.acquireSince > ACQUIRE_TIMEOUT_MS) return this.endTurn(true);
-    turn.acquireTimer = setTimeout(() => this.acquire(turn), 250);
+    if (!this.turn || !this.turn.accepting) return;
+    try { this.replyAudio(Buffer.from(this.dec.decode(Buffer.from(data)))); } catch { /* เฟรมเสีย ข้ามไป */ }
   }
 
   destroy() {
-    this.endTurn(false);
-    clearTimeout(this.idleTimer);
-    if (this.ws) this.ws.close();
+    super.destroy();
     try { this.enc.delete(); this.dec.delete(); } catch { /* ignore */ }
   }
 }
 
+// ---------- OpenAI Realtime (เสียง→เสียง) ----------
+// โหมดกดเพื่อพูด: ปิดตัวตรวจจับเสียงของ OpenAI แล้วสั่งเองว่า "พูดจบแล้ว ตอบได้" (commit + response.create)
+// เซสชันเปิดค้างไว้ระหว่างคุยเพื่อให้บอทจำบริบทก่อนหน้าได้ (ปิดเองเมื่อเงียบ 15 นาที)
+class OpenAiSession extends BaseSession {
+  constructor(userId) {
+    super(userId);
+    this.idleCloseMs = 15 * 60000;
+    this.activeResp = null;       // id ของคำตอบที่กำลังเล่นอยู่ (กันเสียงค้างจากคำตอบที่ถูกยกเลิก)
+    this.items = new Map();       // item_id ของเสียงผู้ใช้ -> messageId (คำถอดเสียงมาช้ากว่าคำตอบได้)
+    this.awaitCommit = null;
+    this.up = null;
+    this.down = null;
+  }
+
+  connect() {
+    if (this.ws && this.ws.readyState <= WebSocket.OPEN) return this.ready;
+    const bot = getBot(this.userId);
+    this.ready = new Promise((resolve, reject) => {
+      if (!bot || !bot.api_key) return reject(new Error('ยังไม่ได้ใส่ API key'));
+      const ws = new WebSocket(`${OPENAI_WS_URL}?model=${encodeURIComponent(bot.model || OPENAI_MODELS[0])}`, {
+        headers: { Authorization: `Bearer ${bot.api_key}` }, handshakeTimeout: 10000,
+      });
+      this.ws = ws;
+      let ready = false;
+      const timer = setTimeout(() => { reject(new Error('OpenAI ไม่ตอบรับการเชื่อมต่อ')); ws.terminate(); }, 15000);
+      ws.on('message', (data) => {
+        let m;
+        try { m = JSON.parse(data); } catch { return; }
+        if (m.type === 'session.created') {
+          return this.sendJson({
+            type: 'session.update',
+            session: {
+              type: 'realtime',
+              output_modalities: ['audio'],
+              instructions: bot.instructions || DEFAULT_INSTRUCTIONS,
+              audio: {
+                input: { format: { type: 'audio/pcm', rate: OPENAI_RATE }, turn_detection: null },
+                output: { format: { type: 'audio/pcm', rate: OPENAI_RATE }, voice: bot.voice || OPENAI_VOICES[0] },
+              },
+            },
+          });
+        }
+        if (m.type === 'session.updated' && !ready) {
+          ready = true;
+          clearTimeout(timer);
+          setError(this.userId, null);
+          // ขอคำถอดเสียงของผู้พูดแยกอีกคำสั่ง — ถ้าบัญชีใช้รุ่นถอดเสียงนี้ไม่ได้ บอทยังคุยได้ตามปกติ
+          this.sendJson({ type: 'session.update', session: { type: 'realtime', audio: { input: { transcription: { model: 'gpt-transcribe' } } } } });
+          return resolve();
+        }
+        if (m.type === 'error') {
+          const msg = (m.error && m.error.message) || 'ข้อผิดพลาดจาก OpenAI';
+          if (!ready) { clearTimeout(timer); reject(new Error(msg)); return ws.close(); }
+          if (m.error && m.error.code !== 'response_cancel_not_active') setError(this.userId, `OpenAI: ${msg}`);
+          return;
+        }
+        this.onEvent(m);
+      });
+      ws.on('unexpected-response', (req, res) => {
+        clearTimeout(timer);
+        reject(new Error(res.statusCode === 401 ? 'API key ไม่ถูกต้อง' : `OpenAI ตอบ HTTP ${res.statusCode}`));
+        req.destroy();
+        if (this.ws === ws) this.ws = null;
+      });
+      ws.on('error', (e) => reject(e));
+      ws.on('close', () => {
+        clearTimeout(timer);
+        reject(new Error('การเชื่อมต่อกับ OpenAI ถูกปิด'));
+        if (this.ws === ws) {
+          this.ws = null;
+          this.activeResp = null;
+          this.items.clear();
+          this.endTurn(false);
+        }
+      });
+    });
+    this.ready.catch((e) => setError(this.userId, `เชื่อมต่อ OpenAI ไม่สำเร็จ: ${e.message}`));
+    return this.ready;
+  }
+
+  pListenStart() {
+    this.up = new Resampler(SAMPLE_RATE, OPENAI_RATE);
+    this.sendJson({ type: 'input_audio_buffer.clear' });
+  }
+
+  pAudio(pcm) {
+    this.sendJson({ type: 'input_audio_buffer.append', audio: this.up.process(pcm).toString('base64') });
+  }
+
+  pListenStop() {
+    this.awaitCommit = this.turn ? this.turn.userMessageId : null;
+    this.sendJson({ type: 'input_audio_buffer.commit' });
+    this.sendJson({ type: 'response.create' });
+  }
+
+  pText(text, speaker) {
+    this.sendJson({ type: 'conversation.item.create', item: { type: 'message', role: 'user', content: [{ type: 'input_text', text: speaker ? `${speaker}: ${text}` : text }] } });
+    this.sendJson({ type: 'response.create' });
+  }
+
+  pAbort() {
+    this.activeResp = null;
+    this.sendJson({ type: 'response.cancel' });
+  }
+
+  onEvent(m) {
+    switch (m.type) {
+      case 'input_audio_buffer.committed':
+        if (this.awaitCommit) this.items.set(m.item_id, this.awaitCommit);
+        this.awaitCommit = null;
+        if (this.items.size > 50) this.items.delete(this.items.keys().next().value);
+        break;
+      case 'conversation.item.input_audio_transcription.completed':
+        this.userTranscript(m.transcript, this.items.get(m.item_id) || -1);
+        this.items.delete(m.item_id);
+        break;
+      case 'response.created':
+        if (this.replyStarted()) {
+          this.activeResp = m.response && m.response.id;
+          this.down = new Resampler(OPENAI_RATE, SAMPLE_RATE);
+        }
+        break;
+      case 'response.output_audio.delta':
+      case 'response.audio.delta': // ชื่อเดิมของรุ่น beta
+        if (m.response_id === this.activeResp && m.delta) this.replyAudio(this.down.process(Buffer.from(m.delta, 'base64')));
+        break;
+      case 'response.output_audio_transcript.done':
+      case 'response.audio_transcript.done':
+        if (m.response_id === this.activeResp) this.replyText(m.transcript);
+        break;
+      case 'response.done': {
+        const r = m.response || {};
+        if (r.status === 'failed') {
+          const err = r.status_details && r.status_details.error;
+          setError(this.userId, `OpenAI: ${(err && err.message) || 'ตอบไม่สำเร็จ'}`);
+        }
+        if (r.id === this.activeResp) {
+          this.activeResp = null;
+          this.replyDone();
+        }
+        break;
+      }
+    }
+  }
+}
+
 function sessionOf(userId) {
-  if (!sessions.has(userId)) sessions.set(userId, new Session(userId));
+  if (!sessions.has(userId)) {
+    const bot = getBot(userId);
+    sessions.set(userId, bot && bot.provider === 'openai' ? new OpenAiSession(userId) : new XiaozhiSession(userId));
+  }
   return sessions.get(userId);
 }
 function dropSession(userId) {
@@ -325,20 +588,20 @@ function init() {
 // ข้อความพิมพ์ในช่อง → บอทที่เปิด "ตอบข้อความพิมพ์" จะตอบเป็นเสียง
 function onText(channelId, user, text) {
   if (user.is_bot) return;
-  for (const b of botsIn(channelId)) if (b.reply_text) sessionOf(b.user_id).sendText(channelId, text.slice(0, 1000));
+  for (const b of botsIn(channelId)) if (b.reply_text) sessionOf(b.user_id).sendText(channelId, text.slice(0, 2000), user.display_name || user.username);
 }
 
 // ---------- จัดการบอท ----------
-function createBot({ name, orgId, createdBy }) {
-  const { deviceId, clientId } = newIdentity();
+function createBot({ name, orgId, createdBy, provider = 'xiaozhi', apiKey = null, model = null, voice = null, instructions = null }) {
+  const { deviceId, clientId } = provider === 'xiaozhi' ? newIdentity() : { deviceId: '', clientId: '' };
   const now = Date.now();
   return db.transaction(() => {
     let username;
     do { username = `bot_${crypto.randomBytes(4).toString('hex')}`; } while (db.prepare('SELECT 1 FROM users WHERE username = ?').get(username));
     const info = db.prepare("INSERT INTO users (username, password_hash, role, display_name, is_bot, friend_code, created_at) VALUES (?, '!', 'user', ?, 1, ?, ?)")
       .run(username, name, uniqueCode('users', 'friend_code'), now);
-    db.prepare('INSERT INTO bots (user_id, org_id, device_id, client_id, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(info.lastInsertRowid, orgId || null, deviceId, clientId, createdBy, now);
+    db.prepare('INSERT INTO bots (user_id, org_id, provider, device_id, client_id, api_key, model, voice, instructions, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(info.lastInsertRowid, orgId || null, provider, deviceId, clientId, apiKey, model, voice, instructions, createdBy, now);
     return Number(info.lastInsertRowid);
   })();
 }
@@ -356,6 +619,11 @@ function botDto(b) {
   const s = sessions.get(b.user_id);
   return {
     ...A.publicUser(u),
+    provider: b.provider,
+    model: b.model,
+    voice: b.voice,
+    instructions: b.instructions || '',
+    hasKey: !!b.api_key, // ไม่ส่ง API key กลับไปที่หน้าเว็บ
     botOrgId: b.org_id,
     botOrgName: b.org_id ? (A.getOrg(b.org_id) || {}).name || null : null,
     activated: !!b.activated,
@@ -371,4 +639,4 @@ function botDto(b) {
   };
 }
 
-module.exports = { init, onText, getBot, createBot, resetIdentity, checkActivation, dropSession, botDto };
+module.exports = { init, onText, getBot, createBot, resetIdentity, checkActivation, dropSession, botDto, OPENAI_MODELS, OPENAI_VOICES, DEFAULT_INSTRUCTIONS };

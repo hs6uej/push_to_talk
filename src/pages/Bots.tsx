@@ -1,4 +1,4 @@
-// หน้าจัดการบอท — บอทโต้ตอบด้วยเสียงจาก Xiaozhi (xiaozhi.me) ที่เพิ่มลงช่องได้
+// หน้าจัดการบอท — บอทโต้ตอบด้วยเสียง (OpenAI Realtime แบบคุยกับ ChatGPT หรือ Xiaozhi) ที่เพิ่มลงช่องได้
 import React, { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { BotIcon, PlusIcon, RefreshCwIcon, Trash2Icon, XIcon } from 'lucide-react';
@@ -6,6 +6,9 @@ import { api, Bot, isSuper, Org } from '../lib/api';
 import { store, useStore } from '../lib/store';
 import AvatarEditor from '../components/AvatarEditor';
 import { Badge, btnGhost, btnPrimary, card, inputCls, PageHeader, timeAgo, Toggle } from '../components/ui';
+
+interface OpenAiOptions { models: string[]; voices: string[]; defaultInstructions: string }
+const MODEL_HINT: Record<string, string> = { 'gpt-realtime-2.1': 'ฉลาดสุด', 'gpt-realtime-2.1-mini': 'เร็วและถูกกว่า', 'gpt-realtime': 'รุ่นก่อน' };
 
 const Bots: React.FC = () => {
   const me = useStore((s) => s.me);
@@ -15,10 +18,15 @@ const Bots: React.FC = () => {
   const [name, setName] = useState('');
   const [orgId, setOrgId] = useState('');
   const [busy, setBusy] = useState(false);
+  const [provider, setProvider] = useState<Bot['provider']>('openai');
+  const [apiKey, setApiKey] = useState('');
+  const [model, setModel] = useState('');
+  const [voice, setVoice] = useState('');
+  const [openai, setOpenai] = useState<OpenAiOptions>({ models: [], voices: [], defaultInstructions: '' });
   const superUser = isSuper(me);
 
   const load = useCallback(() => {
-    api.get<{ bots: Bot[] }>('/api/bots').then((r) => setBots(r.bots)).catch((e) => store.toast(e.message, 'error'));
+    api.get<{ bots: Bot[]; openai: OpenAiOptions }>('/api/bots').then((r) => { setBots(r.bots); setOpenai(r.openai); }).catch((e) => store.toast(e.message, 'error'));
   }, []);
   useEffect(load, [load, channels]);
   useEffect(() => {
@@ -28,7 +36,7 @@ const Bots: React.FC = () => {
   const patchBot = (b: Bot) => setBots((list) => (list || []).map((x) => (x.id === b.id ? b : x)));
 
   // ระหว่างรอกรอกรหัสใน xiaozhi.me ให้ถามสถานะเป็นระยะ
-  const waiting = (bots || []).filter((b) => !b.activated && b.enabled).map((b) => b.id).join(',');
+  const waiting = (bots || []).filter((b) => b.provider === 'xiaozhi' && !b.activated && b.enabled).map((b) => b.id).join(',');
   useEffect(() => {
     if (!waiting) return;
     const t = setInterval(() => {
@@ -52,9 +60,12 @@ const Bots: React.FC = () => {
     if (!name.trim()) return;
     setBusy(true);
     await act(async () => {
-      await api.post('/api/bots', { name, orgId: orgId ? Number(orgId) : undefined });
+      const extra = provider === 'openai' ? { apiKey, model: model || undefined, voice: voice || undefined } : {};
+      const r = await api.post<{ bot: Bot }>('/api/bots', { name, provider, orgId: orgId ? Number(orgId) : undefined, ...extra });
       setName('');
-    }, 'สร้างบอทแล้ว — นำรหัส 6 หลักไปกรอกที่ xiaozhi.me');
+      setApiKey('');
+      store.toast(provider === 'xiaozhi' ? 'สร้างบอทแล้ว — นำรหัส 6 หลักไปกรอกที่ xiaozhi.me' : r.bot.activated ? 'สร้างบอทแล้ว — เพิ่มลงช่องได้เลย' : 'สร้างบอทแล้ว แต่ API key ยังใช้ไม่ได้', r.bot.activated || provider === 'xiaozhi' ? 'info' : 'error');
+    });
     setBusy(false);
   };
 
@@ -66,27 +77,44 @@ const Bots: React.FC = () => {
 
   return (
     <div className="flex-1 min-h-0 overflow-y-auto">
-      <PageHeader title="บอทโต้ตอบ (Xiaozhi)" />
+      <PageHeader title="บอทโต้ตอบ" />
       <div className="p-4 max-w-3xl mx-auto space-y-4">
         <div className={`${card} p-4 text-sm space-y-2`}>
           <p className="font-semibold flex items-center gap-2"><BotIcon className="w-4 h-4" /> วิธีใช้</p>
-          <ol className="list-decimal pl-5 space-y-1 text-slate-600 dark:text-slate-300">
-            <li>สร้างบอทด้านล่าง ระบบจะออก <b>รหัส 6 หลัก</b></li>
-            <li>เปิด <a href="https://xiaozhi.me/console/agents" target="_blank" rel="noreferrer" className="text-emerald-600 underline">xiaozhi.me → Agents</a> เลือก agent ที่ต้องการ (หรือกด <b>Add Device</b>) แล้วกรอกรหัสนั้น</li>
+          <ul className="list-disc pl-5 space-y-1 text-slate-600 dark:text-slate-300">
+            <li><b>OpenAI (คุยเสียงแบบ ChatGPT)</b> — ใส่ API key จาก <a href="https://platform.openai.com/api-keys" target="_blank" rel="noreferrer" className="text-emerald-600 underline">platform.openai.com</a> (คิดเงินตามการใช้งาน แยกจากค่าสมาชิก ChatGPT) แล้วตั้งบุคลิกของบอทได้ที่นี่</li>
+            <li><b>Xiaozhi</b> — ระบบออกรหัส 6 หลัก นำไปกรอกที่ <a href="https://xiaozhi.me/console/agents" target="_blank" rel="noreferrer" className="text-emerald-600 underline">xiaozhi.me</a> (Add Device) เพื่อผูกกับ agent</li>
             <li>เมื่อสถานะขึ้น “พร้อมใช้งาน” ให้เพิ่มบอทลงช่อง — บอทจะฟังทุกครั้งที่มีคนกดพูดในช่อง แล้วตอบกลับเป็นเสียง</li>
-          </ol>
-          <p className="text-xs text-slate-500">บุคลิก เสียง และความรู้ของบอทตั้งค่าที่ agent ใน xiaozhi.me · ระหว่างบอทพูด กดพูดแทรกได้ทันที · เสียงที่พูดในช่องที่มีบอทจะถูกส่งไปประมวลผลที่ Xiaozhi</p>
+          </ul>
+          <p className="text-xs text-slate-500">ระหว่างบอทพูด กดพูดแทรกได้ทันที · เสียงที่พูดในช่องที่มีบอทจะถูกส่งไปประมวลผลที่ผู้ให้บริการของบอท (OpenAI หรือ Xiaozhi)</p>
         </div>
 
-        <form onSubmit={create} className={`${card} p-4 flex flex-wrap gap-2`}>
-          <input value={name} onChange={(e) => setName(e.target.value)} maxLength={40} placeholder="ชื่อบอท เช่น Javis" className={`${inputCls} flex-1 min-w-[10rem]`} aria-label="ชื่อบอท" />
-          {superUser && (
-            <select value={orgId} onChange={(e) => setOrgId(e.target.value)} className={`${inputCls} w-auto`} aria-label="ขอบเขตของบอท">
-              <option value="">ส่วนกลาง (ใช้ได้ทุกช่อง)</option>
-              {orgs.map((o) => <option key={o.id} value={o.id}>องค์กร {o.name}</option>)}
+        <form onSubmit={create} className={`${card} p-4 space-y-2`}>
+          <div className="flex flex-wrap gap-2">
+            <select value={provider} onChange={(e) => setProvider(e.target.value as Bot['provider'])} className={`${inputCls} w-auto`} aria-label="ชนิดบอท">
+              <option value="openai">OpenAI (แบบ ChatGPT)</option>
+              <option value="xiaozhi">Xiaozhi</option>
             </select>
+            <input value={name} onChange={(e) => setName(e.target.value)} maxLength={40} placeholder="ชื่อบอท เช่น Javis" className={`${inputCls} flex-1 min-w-[10rem]`} aria-label="ชื่อบอท" />
+            {superUser && (
+              <select value={orgId} onChange={(e) => setOrgId(e.target.value)} className={`${inputCls} w-auto`} aria-label="ขอบเขตของบอท">
+                <option value="">ส่วนกลาง (ใช้ได้ทุกช่อง)</option>
+                {orgs.map((o) => <option key={o.id} value={o.id}>องค์กร {o.name}</option>)}
+              </select>
+            )}
+          </div>
+          {provider === 'openai' && (
+            <div className="flex flex-wrap gap-2">
+              <input type="password" autoComplete="off" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder="OpenAI API key (sk-...)" className={`${inputCls} flex-1 min-w-[14rem] font-mono`} aria-label="OpenAI API key" />
+              <select value={model} onChange={(e) => setModel(e.target.value)} className={`${inputCls} w-auto`} aria-label="รุ่น">
+                {openai.models.map((m) => <option key={m} value={m}>{m}{MODEL_HINT[m] ? ` — ${MODEL_HINT[m]}` : ''}</option>)}
+              </select>
+              <select value={voice} onChange={(e) => setVoice(e.target.value)} className={`${inputCls} w-auto`} aria-label="เสียง">
+                {openai.voices.map((v) => <option key={v} value={v}>เสียง {v}</option>)}
+              </select>
+            </div>
           )}
-          <button className={btnPrimary} disabled={busy || !name.trim()}><PlusIcon className="w-4 h-4" /> {busy ? 'กำลังสร้าง...' : 'สร้างบอท'}</button>
+          <button className={btnPrimary} disabled={busy || !name.trim() || (provider === 'openai' && !apiKey.trim())}><PlusIcon className="w-4 h-4" /> {busy ? 'กำลังสร้าง...' : 'สร้างบอท'}</button>
         </form>
 
         {bots === null && <p className="text-center text-slate-400 text-sm">กำลังโหลด...</p>}
@@ -115,7 +143,8 @@ const Bots: React.FC = () => {
                     className="w-full bg-transparent font-semibold text-lg focus:outline-none focus:ring-2 focus:ring-emerald-500 rounded px-1 -mx-1"
                   />
                   <div className="flex flex-wrap items-center gap-1.5">
-                    {!b.enabled ? <Badge>ปิดอยู่</Badge> : b.activated ? <Badge tone="green">พร้อมใช้งาน</Badge> : <Badge tone="amber">รอผูกกับ Xiaozhi</Badge>}
+                    <Badge tone="sky">{b.provider === 'openai' ? 'OpenAI' : 'Xiaozhi'}</Badge>
+                    {!b.enabled ? <Badge>ปิดอยู่</Badge> : b.activated ? <Badge tone="green">พร้อมใช้งาน</Badge> : <Badge tone="amber">{b.provider === 'openai' ? 'API key ใช้ไม่ได้' : 'รอผูกกับ Xiaozhi'}</Badge>}
                     {b.busy && <Badge tone="sky">กำลังสนทนา</Badge>}
                     <Badge>{b.botOrgId ? `องค์กร ${b.botOrgName}` : 'ส่วนกลาง'}</Badge>
                     {b.lastActive && <span className="text-xs text-slate-500">ตอบล่าสุด {timeAgo(b.lastActive)}</span>}
@@ -130,7 +159,8 @@ const Bots: React.FC = () => {
                 </button>
               </div>
 
-              {!b.activated && (
+              {b.provider === 'openai' && <OpenAiSettings bot={b} options={openai} onSave={(body, ok) => act(() => api.patch(`/api/bots/${b.id}`, body), ok)} />}
+              {b.provider === 'xiaozhi' && !b.activated && (
                 <div className="rounded-xl border border-amber-300 bg-amber-50 dark:bg-amber-500/10 p-3 flex flex-wrap items-center gap-3">
                   <div className="flex-1 min-w-[12rem]">
                     <p className="text-xs text-amber-800 dark:text-amber-300">รหัสเปิดใช้งาน — กรอกที่ xiaozhi.me (Add Device)</p>
@@ -177,7 +207,7 @@ const Bots: React.FC = () => {
                 )}
               </div>
 
-              {b.activated && (
+              {b.provider === 'xiaozhi' && b.activated && (
                 <button
                   onClick={() => confirm('ออกรหัสใหม่เพื่อผูกกับ agent ตัวอื่น? ต้องกรอกรหัสใน xiaozhi.me อีกครั้ง (อุปกรณ์เดิมใน xiaozhi.me ลบทิ้งได้)') && act(() => api.post(`/api/bots/${b.id}/reset`), 'ออกรหัสใหม่แล้ว')}
                   className="text-xs text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 underline"
@@ -188,6 +218,40 @@ const Bots: React.FC = () => {
             </div>
           );
         })}
+      </div>
+    </div>
+  );
+};
+
+// ค่าตั้งของบอท OpenAI: บุคลิก (คำสั่ง), รุ่น, เสียง, เปลี่ยน API key
+const OpenAiSettings: React.FC<{ bot: Bot; options: OpenAiOptions; onSave: (body: object, ok: string) => void }> = ({ bot, options, onSave }) => {
+  const [instructions, setInstructions] = useState(bot.instructions);
+  const [key, setKey] = useState('');
+  useEffect(() => setInstructions(bot.instructions), [bot.instructions]);
+  const models = bot.model && !options.models.includes(bot.model) ? [bot.model, ...options.models] : options.models;
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap gap-2">
+        <select value={bot.model || ''} onChange={(e) => onSave({ model: e.target.value }, 'เปลี่ยนรุ่นแล้ว')} className={`${inputCls} w-auto`} aria-label="รุ่น">
+          {models.map((m) => <option key={m} value={m}>{m}{MODEL_HINT[m] ? ` — ${MODEL_HINT[m]}` : ''}</option>)}
+        </select>
+        <select value={bot.voice || ''} onChange={(e) => onSave({ voice: e.target.value }, 'เปลี่ยนเสียงแล้ว')} className={`${inputCls} w-auto`} aria-label="เสียง">
+          {options.voices.map((v) => <option key={v} value={v}>เสียง {v}</option>)}
+        </select>
+      </div>
+      <textarea
+        value={instructions}
+        onChange={(e) => setInstructions(e.target.value)}
+        maxLength={4000}
+        rows={4}
+        placeholder={`บุคลิก/คำสั่งของบอท (เว้นว่าง = ค่าเริ่มต้น)\n${options.defaultInstructions}`}
+        className={inputCls}
+        aria-label="บุคลิกและคำสั่งของบอท"
+      />
+      <div className="flex flex-wrap gap-2">
+        <button className={btnGhost} disabled={instructions === bot.instructions} onClick={() => onSave({ instructions }, 'บันทึกบุคลิกแล้ว — มีผลกับบทสนทนาถัดไป')}>บันทึกบุคลิก</button>
+        <input type="password" autoComplete="off" value={key} onChange={(e) => setKey(e.target.value)} placeholder={bot.hasKey ? 'เปลี่ยน API key (sk-...)' : 'ใส่ API key (sk-...)'} className={`${inputCls} flex-1 min-w-[12rem] font-mono`} aria-label="API key ใหม่" />
+        <button className={btnGhost} disabled={!key.trim()} onClick={() => { onSave({ apiKey: key }, 'บันทึก API key แล้ว'); setKey(''); }}>บันทึก key</button>
       </div>
     </div>
   );
