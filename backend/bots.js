@@ -26,6 +26,17 @@ const OPENAI_VOICES = ['marin', 'cedar', 'alloy', 'ash', 'ballad', 'coral', 'ech
 const OPENAI_RATE = 24000; // Realtime API รับ/ส่ง PCM16 ที่ 24 kHz เท่านั้น
 const DEFAULT_INSTRUCTIONS = 'คุณเป็นผู้ช่วยที่คุยด้วยเสียงในห้องวิทยุสื่อสารแบบกดเพื่อพูด ตอบเป็นภาษาไทยที่เป็นธรรมชาติเหมือนคนคุยกัน กระชับ ตรงประเด็น ถ้าไม่แน่ใจให้บอกตรงๆ ว่าไม่แน่ใจ ถ้าผู้ใช้พูดภาษาอื่นให้ตอบภาษานั้น';
 
+// วันเวลาปัจจุบัน (เวลาไทย) ต่อท้ายคำสั่งของบอท — รุ่นเสียงไม่มีนาฬิกาในตัว จึงต้องบอกให้
+const BOT_TIMEZONE = process.env.BOT_TIMEZONE || 'Asia/Bangkok';
+const GOOGLE_REFRESH_MS = Number(process.env.GOOGLE_REFRESH_MS) || 120000; // เชื่อมต่อเก่ากว่านี้ให้ต่อใหม่ (พร้อมบริบทเดิม) เพื่อให้เวลาที่บอทรู้ไม่คลาดเคลื่อน
+function nowNote() {
+  const d = new Date();
+  const date = new Intl.DateTimeFormat('th-TH-u-ca-buddhist', { timeZone: BOT_TIMEZONE, weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }).format(d);
+  const time = new Intl.DateTimeFormat('th-TH', { timeZone: BOT_TIMEZONE, hour: '2-digit', minute: '2-digit', hour12: false }).format(d);
+  return `[ข้อมูลจากระบบ] ขณะนี้คือ${date} เวลา ${time} น. ตามเวลาประเทศไทย ใช้ข้อมูลนี้เมื่อถูกถามวัน เวลา หรือเรื่องที่ต้องรู้วันเวลาปัจจุบัน และถือว่าถูกต้องกว่าความจำของคุณ`;
+}
+const withNow = (bot) => `${bot.instructions || DEFAULT_INSTRUCTIONS}\n\n${nowNote()}`;
+
 const GOOGLE_TOKEN_URL = process.env.GOOGLE_TOKEN_URL || 'https://oauth2.googleapis.com/token';
 const GOOGLE_LIVE_WS_URL = process.env.GOOGLE_LIVE_WS_URL || ''; // ว่าง = wss://{location}-aiplatform.googleapis.com/...
 const GOOGLE_MODELS = ['gemini-3.8-live', 'gemini-live-2.5-flash-native-audio'];
@@ -622,7 +633,7 @@ class OpenAiSession extends BaseSession {
             session: {
               type: 'realtime',
               output_modalities: ['audio'],
-              instructions: bot.instructions || DEFAULT_INSTRUCTIONS,
+              instructions: withNow(bot),
               audio: {
                 input: { format: { type: 'audio/pcm', rate: OPENAI_RATE }, turn_detection: null },
                 output: { format: { type: 'audio/pcm', rate: OPENAI_RATE }, voice: bot.voice || OPENAI_VOICES[0] },
@@ -669,7 +680,14 @@ class OpenAiSession extends BaseSession {
     return this.ready;
   }
 
+  // อัปเดตวันเวลาในคำสั่งก่อนทุกรอบ (การเชื่อมต่ออยู่ได้นาน เวลาที่บอกไว้ตอนเชื่อมต่อจะเก่า)
+  refreshNow() {
+    const bot = getBot(this.userId);
+    if (bot) this.sendJson({ type: 'session.update', session: { type: 'realtime', instructions: withNow(bot) } });
+  }
+
   pListenStart() {
+    this.refreshNow();
     this.up = new Resampler(SAMPLE_RATE, OPENAI_RATE);
     this.sendJson({ type: 'input_audio_buffer.clear' });
   }
@@ -685,6 +703,7 @@ class OpenAiSession extends BaseSession {
   }
 
   pText(text, speaker) {
+    this.refreshNow();
     this.sendJson({ type: 'conversation.item.create', item: { type: 'message', role: 'user', content: [{ type: 'input_text', text: speaker ? `${speaker}: ${text}` : text }] } });
     this.sendJson({ type: 'response.create' });
   }
@@ -743,6 +762,8 @@ class GoogleSession extends BaseSession {
     super(userId);
     this.idleCloseMs = 9 * 60000;
     this.handle = null;      // สำหรับต่อบทสนทนาเดิม
+    this.bare = false;       // true = เซิร์ฟเวอร์ไม่รับการค้น Google จึงเชื่อมแบบไม่ค้น
+    this.openedAt = 0;
     this.minimal = false;    // true = เซิร์ฟเวอร์ไม่รับค่าตั้งเสริม จึงใช้ค่าตั้งขั้นต่ำ
     this.accept = false;     // รับเสียงตอบเฉพาะหลังส่งคำถามของรอบนี้แล้ว (กันเสียงค้างจากรอบที่ถูกแทรก)
     this.outText = '';
@@ -758,10 +779,11 @@ class GoogleSession extends BaseSession {
         responseModalities: ['AUDIO'],
         speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: bot.voice || GOOGLE_VOICES[0] } } },
       },
-      systemInstruction: { parts: [{ text: bot.instructions || DEFAULT_INSTRUCTIONS }] },
+      systemInstruction: { parts: [{ text: withNow(bot) }] },
       realtimeInputConfig: { automaticActivityDetection: { disabled: true } },
     };
-    if (variant !== 'minimal') {
+    if (bot.search && variant !== 'bare') setup.tools = [{ googleSearch: {} }]; // ค้น Google ฝั่งเซิร์ฟเวอร์ของ Google เอง ไม่ต้องตอบ tool call
+    if (variant !== 'minimal' && variant !== 'bare') {
       setup.inputAudioTranscription = {};
       setup.outputAudioTranscription = {};
       setup.contextWindowCompression = { slidingWindow: {} };
@@ -770,12 +792,19 @@ class GoogleSession extends BaseSession {
     return { setup };
   }
 
-  // ลองเชื่อมตามลำดับ: ต่อบทสนทนาเดิม → เริ่มใหม่พร้อมค่าตั้งเสริม → ค่าตั้งขั้นต่ำ
+  // ลองเชื่อมตามลำดับ: ต่อบทสนทนาเดิม → เริ่มใหม่พร้อมค่าตั้งเสริม → ค่าตั้งขั้นต่ำ → (ถ้าเปิดค้น Google) ขั้นต่ำแบบไม่ค้น
   connect() {
+    // การเชื่อมต่อเก่าแล้ว และต่อบทสนทนาเดิมได้ → ต่อใหม่เพื่อให้บอทรู้เวลาปัจจุบัน
+    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.handle && !this.minimal && Date.now() - this.openedAt > GOOGLE_REFRESH_MS) {
+      const old = this.ws;
+      this.ws = null;
+      old.close();
+    }
     if (this.ws && this.ws.readyState <= WebSocket.OPEN) return this.ready;
-    const variants = this.minimal ? ['minimal'] : [...(this.handle ? ['resume'] : []), 'full', 'minimal'];
     this.ready = (async () => {
       const bot = getBot(this.userId);
+      const variants = this.bare ? ['bare'] : this.minimal ? ['minimal'] : [...(this.handle ? ['resume'] : []), 'full', 'minimal'];
+      if (bot && bot.search && !this.bare) variants.push('bare');
       if (!bot || !bot.credentials) throw new Error('ยังไม่ได้อัปโหลดไฟล์ .json');
       const sa = parseServiceAccount(bot.credentials);
       const token = await googleAccessToken(sa);
@@ -783,7 +812,11 @@ class GoogleSession extends BaseSession {
       for (const variant of variants) {
         try {
           await this.open(bot, sa, token, variant);
-          if (variant === 'minimal') this.minimal = true;
+          if (variant === 'minimal' || variant === 'bare') this.minimal = true;
+          if (variant === 'bare') {
+            this.bare = true;
+            setError(this.userId, `Google ไม่รับการค้นหากับรุ่น/location นี้ — บอทยังคุยได้แต่ไม่ค้นข้อมูลสด (${lastErr ? lastErr.message : ''})`);
+          }
           return;
         } catch (e) {
           lastErr = e;
@@ -811,8 +844,9 @@ class GoogleSession extends BaseSession {
         try { m = JSON.parse(data.toString()); } catch { return; }
         if (m.setupComplete && !ready) {
           ready = true;
+          this.openedAt = Date.now();
           clearTimeout(timer);
-          setError(this.userId, null);
+          if (variant !== 'bare') setError(this.userId, null);
           return resolve();
         }
         this.onEvent(m);
@@ -1002,6 +1036,7 @@ function botDto(b) {
     instructions: b.instructions || '',
     hasKey: !!(b.api_key || b.credentials), // ไม่ส่ง API key / ไฟล์ .json กลับไปที่หน้าเว็บ
     location: b.location,
+    search: !!b.search,
     project: b.provider === 'google' ? googleInfo(b).project : null,       // ชื่อโปรเจกต์และอีเมลของ service account ไม่ใช่ความลับ
     clientEmail: b.provider === 'google' ? googleInfo(b).email : null,
     botOrgId: b.org_id,

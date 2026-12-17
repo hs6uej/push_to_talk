@@ -64,6 +64,7 @@ function googleFields(b, { requireKey }) {
     if (!B.GOOGLE_VOICES.includes(b.voice)) return { error: 'เสียงไม่ถูกต้อง' };
     out.voice = b.voice;
   }
+  if (b.search !== undefined) out.search = b.search ? 1 : 0;
   if (b.instructions !== undefined) out.instructions = H.cleanText(b.instructions, 4000) || null;
   return out;
 }

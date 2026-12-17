@@ -78,6 +78,7 @@ export interface Bot extends User {
   provider: 'openai' | 'google' | 'xiaozhi';
   model: string | null;      // เฉพาะ OpenAI / Google
   location: string | null;   // เฉพาะ Google (region ของ Vertex AI)
+  search: boolean;           // เฉพาะ Google: ค้น Google ได้
   project: string | null;
   clientEmail: string | null;
   voice: string | null;

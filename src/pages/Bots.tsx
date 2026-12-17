@@ -529,6 +529,15 @@ const GoogleSettings: React.FC<{ bot: Bot; options: GoogleOptions; placeholder: 
           </div>
         )}
       </Section>
+      <Section title="ข้อมูลสด">
+        <Toggle
+          label="ค้นข้อมูลจาก Google"
+          hint="ให้บอทค้นเองเมื่อถูกถามเรื่องสดใหม่ เช่น อากาศ ฝุ่น ราคาทอง ข่าว — ตอบช้าลงเล็กน้อย และมีค่าค้นหาที่บัญชี Google Cloud เมื่อเกินโควตาฟรี"
+          checked={bot.search}
+          onChange={(v) => onSave({ search: v }, v ? 'เปิดการค้น Google แล้ว — กดทดสอบเสียงเพื่อเช็ค' : 'ปิดการค้น Google แล้ว')}
+        />
+        <p className="text-xs text-slate-500">บอททุกตัวรู้วันและเวลาปัจจุบัน (เวลาไทย) อยู่แล้ว ไม่ต้องเปิดการค้น</p>
+      </Section>
       <Section title="บุคลิกและคำสั่ง">
         <textarea
           value={instructions}
