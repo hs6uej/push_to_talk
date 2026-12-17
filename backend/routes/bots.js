@@ -101,6 +101,96 @@ router.get('/channels/:id/bots', H.auth, (req, res) => {
   res.json({ bots: rows.map(A.publicUser) });
 });
 
+// ---------- สมาร์ทโฮม (Smart Life / Tuya) ของบอท ----------
+const tuya = require('../tuya');
+const SH = require('../smarthome');
+const validTuya = (v) => typeof v === 'string' && /^[\w-]{8,80}$/.test(v.trim());
+function homeBot(req, res) {
+  const bot = loadBot(req, res);
+  if (!bot) return null;
+  if (bot.provider === 'xiaozhi') { res.status(400).json({ error: 'บอท Xiaozhi เชื่อมสมาร์ทโฮมจากระบบนี้ไม่ได้' }); return null; }
+  return bot;
+}
+function saveHome(bot, cfg) {
+  db.prepare('UPDATE bots SET smarthome = ? WHERE user_id = ?').run(cfg ? JSON.stringify(cfg) : null, bot.user_id);
+  B.dropSession(bot.user_id); // รายการอุปกรณ์อยู่ในคำสั่งของบอท จึงต้องเริ่มการเชื่อมต่อใหม่
+}
+const homeReply = (bot, all) => {
+  const fresh = B.getBot(bot.user_id);
+  const c = SH.config(fresh);
+  const allowed = new Set(c ? c.devices.map((d) => d.id) : []);
+  return { bot: B.botDto(fresh), regions: Object.entries(tuya.REGIONS).map(([id, r]) => ({ id, label: r.label })), devices: all ? all.map((d) => ({ ...d, allowed: allowed.has(d.id) })) : undefined };
+};
+
+// เชื่อม/รีเฟรช: ส่ง accessId + secret (ครั้งแรกหรือเปลี่ยน) หรือไม่ส่งเพื่อดึงรายการอุปกรณ์ใหม่ — ระบบหา data center ให้เอง
+router.post('/bots/:id/smarthome', H.auth, async (req, res) => {
+  const bot = homeBot(req, res);
+  if (!bot) return;
+  const b = req.body || {};
+  const old = SH.config(bot);
+  const creds = b.accessId !== undefined || b.secret !== undefined;
+  if (creds && (!validTuya(b.accessId) || !validTuya(b.secret))) return res.status(400).json({ error: 'Access ID / Access Secret ไม่ถูกต้อง (คัดลอกจากหน้า Overview ของ Cloud Project ที่ platform.tuya.com)' });
+  if (!creds && !old) return res.status(400).json({ error: 'ยังไม่ได้ใส่ Access ID / Access Secret' });
+  const accessId = creds ? b.accessId.trim() : old.accessId;
+  const secret = creds ? b.secret.trim() : old.secret;
+  const region = tuya.REGIONS[b.region] ? b.region : old ? old.region : 'sg';
+  try {
+    const found = await tuya.detect(accessId, secret, region);
+    const names = new Map(found.devices.map((d) => [d.id, d]));
+    // คงรายการที่เคยอนุญาตไว้ (เฉพาะตัวที่ยังอยู่ในบัญชี) และอัปเดตชื่อ
+    const keep = old && old.accessId === accessId ? old.devices.filter((d) => names.has(d.id)).map((d) => ({ id: d.id, name: names.get(d.id).name, category: names.get(d.id).category })) : [];
+    saveHome(bot, { accessId, secret, region: found.region, enabled: old ? old.enabled : true, devices: keep });
+    if (creds) audit(req.user, 'bot-update', { id: bot.user_id, smarthome: 'เชื่อม Smart Life', region: found.region, found: found.devices.length }, req.ip, bot.org_id);
+    res.json(homeReply(bot, found.devices));
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+// เลือกอุปกรณ์ที่บอทสั่งได้ / เปิด-ปิดการสั่งงาน
+router.patch('/bots/:id/smarthome', H.auth, async (req, res) => {
+  const bot = homeBot(req, res);
+  if (!bot) return;
+  const c = SH.config(bot);
+  if (!c) return res.status(400).json({ error: 'ยังไม่ได้เชื่อม Smart Life' });
+  const b = req.body || {};
+  let all;
+  try {
+    if (Array.isArray(b.allowed)) {
+      const want = new Set(b.allowed.map(String).slice(0, 50));
+      all = await tuya.listDevices(c);
+      c.devices = all.filter((d) => want.has(d.id)).map((d) => ({ id: d.id, name: d.name, category: d.category }));
+    }
+    if (b.enabled !== undefined) c.enabled = !!b.enabled;
+    saveHome(bot, c);
+    audit(req.user, 'bot-update', { id: bot.user_id, smarthome: { enabled: c.enabled, devices: c.devices.map((d) => d.name) } }, req.ip, bot.org_id);
+    res.json(homeReply(bot, all));
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+// ทดสอบเปิด/ปิดอุปกรณ์จากหน้าเว็บ (ไม่ผ่านบอท)
+router.post('/bots/:id/smarthome/test', H.auth, async (req, res) => {
+  const bot = homeBot(req, res);
+  if (!bot) return;
+  const c = SH.config(bot);
+  const b = req.body || {};
+  if (!c) return res.status(400).json({ error: 'ยังไม่ได้เชื่อม Smart Life' });
+  if (!/^[\w-]{6,64}$/.test(String(b.deviceId || '')) || !['on', 'off'].includes(b.power)) return res.status(400).json({ error: 'คำสั่งไม่ถูกต้อง' });
+  const r = await SH.control({ ...c, devices: [{ id: String(b.deviceId), name: 'x' }] }, { device: 'x', power: b.power });
+  if (!r.ok) return res.status(400).json({ error: (r.results && r.results[0] && r.results[0].error) || r.error || 'สั่งไม่สำเร็จ' });
+  res.json({ ok: true });
+});
+
+router.delete('/bots/:id/smarthome', H.auth, (req, res) => {
+  const bot = homeBot(req, res);
+  if (!bot) return;
+  saveHome(bot, null);
+  audit(req.user, 'bot-update', { id: bot.user_id, smarthome: 'ยกเลิกการเชื่อม' }, req.ip, bot.org_id);
+  res.json(homeReply(bot));
+});
+
 // Google: ลองทุกคู่ รุ่น × location ว่าโปรเจกต์ของบอทนี้ใช้ได้จริงคู่ไหน
 const scanning = new Set();
 router.post('/bots/:id/google-models', H.auth, async (req, res) => {

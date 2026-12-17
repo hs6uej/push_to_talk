@@ -6,6 +6,7 @@
 const crypto = require('crypto');
 const WebSocket = require('ws');
 const jwt = require('jsonwebtoken');
+const SH = require('./smarthome');
 const OpusScript = require('opusscript');
 const { db, uniqueCode } = require('./db');
 const A = require('./access');
@@ -35,7 +36,7 @@ function nowNote() {
   const time = new Intl.DateTimeFormat('th-TH', { timeZone: BOT_TIMEZONE, hour: '2-digit', minute: '2-digit', hour12: false }).format(d);
   return `[ข้อมูลจากระบบ] ขณะนี้คือ${date} เวลา ${time} น. ตามเวลาประเทศไทย ใช้ข้อมูลนี้เมื่อถูกถามวัน เวลา หรือเรื่องที่ต้องรู้วันเวลาปัจจุบัน และถือว่าถูกต้องกว่าความจำของคุณ`;
 }
-const withNow = (bot) => `${bot.instructions || DEFAULT_INSTRUCTIONS}\n\n${nowNote()}`;
+const withNow = (bot) => [bot.instructions || DEFAULT_INSTRUCTIONS, nowNote(), SH.note(bot)].filter(Boolean).join('\n\n');
 
 const GOOGLE_TOKEN_URL = process.env.GOOGLE_TOKEN_URL || 'https://oauth2.googleapis.com/token';
 const GOOGLE_LIVE_WS_URL = process.env.GOOGLE_LIVE_WS_URL || ''; // ว่าง = wss://{location}-aiplatform.googleapis.com/...
@@ -634,6 +635,7 @@ class OpenAiSession extends BaseSession {
               type: 'realtime',
               output_modalities: ['audio'],
               instructions: withNow(bot),
+              ...(SH.active(bot) ? { tools: SH.openAiTools(), tool_choice: 'auto' } : {}),
               audio: {
                 input: { format: { type: 'audio/pcm', rate: OPENAI_RATE }, turn_detection: null },
                 output: { format: { type: 'audio/pcm', rate: OPENAI_RATE }, voice: bot.voice || OPENAI_VOICES[0] },
@@ -713,6 +715,14 @@ class OpenAiSession extends BaseSession {
     this.sendJson({ type: 'response.cancel' });
   }
 
+  async runTools(calls) {
+    const turn = this.turn;
+    const bot = getBot(this.userId);
+    const outs = await Promise.all(calls.map((c) => SH.run(bot, c.name, c.arguments)));
+    calls.forEach((c, i) => this.sendJson({ type: 'conversation.item.create', item: { type: 'function_call_output', call_id: c.call_id, output: JSON.stringify(outs[i]) } }));
+    if (this.turn === turn && turn && !turn.listening) this.sendJson({ type: 'response.create' }); // ยังอยู่ในรอบเดิม (ไม่ถูกแทรก) → ให้ตอบผล
+  }
+
   onEvent(m) {
     switch (m.type) {
       case 'input_audio_buffer.committed':
@@ -746,7 +756,9 @@ class OpenAiSession extends BaseSession {
         }
         if (r.id === this.activeResp) {
           this.activeResp = null;
-          this.replyDone();
+          const calls = (r.output || []).filter((o) => o && o.type === 'function_call' && o.call_id);
+          if (calls.length && r.status === 'completed') this.runTools(calls); // สั่งสมาร์ทโฮม แล้วให้รุ่นเสียงตอบผลต่อในรอบเดียวกัน
+          else this.replyDone();
         }
         break;
       }
@@ -782,7 +794,11 @@ class GoogleSession extends BaseSession {
       systemInstruction: { parts: [{ text: withNow(bot) }] },
       realtimeInputConfig: { automaticActivityDetection: { disabled: true } },
     };
-    if (bot.search && variant !== 'bare') setup.tools = [{ googleSearch: {} }]; // ค้น Google ฝั่งเซิร์ฟเวอร์ของ Google เอง ไม่ต้องตอบ tool call
+    // Google ไม่ให้ใช้การค้นกับคำสั่ง (function) ในเซสชันเดียวกัน — ถ้าเชื่อมสมาร์ทโฮมไว้ให้ใช้คำสั่งสมาร์ทโฮม
+    if (variant !== 'bare') {
+      if (SH.active(bot)) setup.tools = SH.googleTools();
+      else if (bot.search) setup.tools = [{ googleSearch: {} }]; // ค้นฝั่งเซิร์ฟเวอร์ของ Google เอง ไม่ต้องตอบ tool call
+    }
     if (variant !== 'minimal' && variant !== 'bare') {
       setup.inputAudioTranscription = {};
       setup.outputAudioTranscription = {};
@@ -804,7 +820,7 @@ class GoogleSession extends BaseSession {
     this.ready = (async () => {
       const bot = getBot(this.userId);
       const variants = this.bare ? ['bare'] : this.minimal ? ['minimal'] : [...(this.handle ? ['resume'] : []), 'full', 'minimal'];
-      if (bot && bot.search && !this.bare) variants.push('bare');
+      if (bot && (bot.search || SH.active(bot)) && !this.bare) variants.push('bare');
       if (!bot || !bot.credentials) throw new Error('ยังไม่ได้อัปโหลดไฟล์ .json');
       const sa = parseServiceAccount(bot.credentials);
       const token = await googleAccessToken(sa);
@@ -815,7 +831,7 @@ class GoogleSession extends BaseSession {
           if (variant === 'minimal' || variant === 'bare') this.minimal = true;
           if (variant === 'bare') {
             this.bare = true;
-            setError(this.userId, `Google ไม่รับการค้นหากับรุ่น/location นี้ — บอทยังคุยได้แต่ไม่ค้นข้อมูลสด (${lastErr ? lastErr.message : ''})`);
+            setError(this.userId, `Google ไม่รับ${SH.active(bot) ? 'คำสั่งสมาร์ทโฮม' : 'การค้นหา'}กับรุ่น/location นี้ — บอทยังคุยได้แต่${SH.active(bot) ? 'สั่งอุปกรณ์ไม่ได้' : 'ไม่ค้นข้อมูลสด'} (${lastErr ? lastErr.message : ''})`);
           }
           return;
         } catch (e) {
@@ -885,6 +901,10 @@ class GoogleSession extends BaseSession {
   }
 
   beginReply() {
+    this.replyGen = (this.replyGen || 0) + 1;
+    this.toolsRunning = 0;
+    this.toolUsed = false;
+    clearTimeout(this.toolTimer);
     this.accept = true;
     this.outText = '';
     this.down = new Resampler(GOOGLE_RATE, SAMPLE_RATE);
@@ -919,6 +939,7 @@ class GoogleSession extends BaseSession {
       if (m.sessionResumptionUpdate.resumable && m.sessionResumptionUpdate.newHandle) this.handle = m.sessionResumptionUpdate.newHandle;
       return;
     }
+    if (m.toolCall) return this.onToolCall(m.toolCall);
     const sc = m.serverContent;
     if (!sc) return;
     if (sc.inputTranscription && sc.inputTranscription.text) {
@@ -931,14 +952,47 @@ class GoogleSession extends BaseSession {
       const d = part.inlineData && part.inlineData.data;
       if (!d) continue;
       if (this.turn && !this.turn.accepting) this.replyStarted();
+      if (this.toolUsed) this.armToolTimer(15000); // ยังมีเสียงตามมา
       this.replyAudio(this.down.process(Buffer.from(d, 'base64')));
     }
     if (sc.turnComplete) {
-      this.accept = false;
-      this.flushUserText();
-      if (this.turn && !this.turn.accepting) return this.endTurn(false); // ไม่มีเสียงตอบ (เช่น ฟังไม่ออก)
-      this.replyText(this.outText.trim());
-      this.replyDone();
+      if (this.toolsRunning > 0) return; // รอผลคำสั่งก่อน แล้วรุ่นเสียงจะพูดต่อ
+      // หลังใช้คำสั่ง รุ่นเสียงอาจพูดเป็น 2 ช่วง (ก่อนและหลังได้ผล) — รอสักครู่ว่ามีเสียงตามมาอีกไหม
+      if (this.toolUsed) return this.armToolTimer(2000);
+      this.finishReply();
+    }
+  }
+
+  finishReply() {
+    clearTimeout(this.toolTimer);
+    this.toolUsed = false;
+    this.accept = false;
+    this.flushUserText();
+    if (this.turn && !this.turn.accepting) return this.endTurn(false); // ไม่มีเสียงตอบ (เช่น ฟังไม่ออก)
+    this.replyText(this.outText.trim());
+    this.replyDone();
+  }
+
+  armToolTimer(ms) {
+    const gen = this.replyGen;
+    clearTimeout(this.toolTimer);
+    this.toolTimer = setTimeout(() => { if (gen === this.replyGen && this.accept && !this.toolsRunning) this.finishReply(); }, ms);
+  }
+
+  // รุ่นเสียงขอใช้คำสั่งสมาร์ทโฮม → ทำ แล้วส่งผลกลับให้พูดต่อ
+  async onToolCall(tc) {
+    const calls = (tc.functionCalls || []).filter((c) => c && c.name);
+    if (!calls.length) return;
+    const gen = this.replyGen;
+    const ws = this.ws;
+    const mine = this.accept; // false = คำสั่งของรอบที่ถูกแทรกไปแล้ว (ยังทำและตอบกลับ แต่ไม่ยุ่งกับรอบปัจจุบัน)
+    if (mine) { this.toolsRunning += 1; this.toolUsed = true; clearTimeout(this.toolTimer); }
+    const bot = getBot(this.userId);
+    const outs = await Promise.all(calls.map((c) => SH.run(bot, c.name, c.args)));
+    if (this.ws === ws) this.sendJson({ toolResponse: { functionResponses: calls.map((c, i) => ({ id: c.id, name: c.name, response: outs[i] })) } });
+    if (mine && gen === this.replyGen) {
+      this.toolsRunning -= 1;
+      this.armToolTimer(15000); // ถ้าไม่มีเสียงตามมาเลย ให้จบรอบ
     }
   }
 }
@@ -1021,6 +1075,13 @@ function resetIdentity(userId) {
     .run(deviceId, clientId, userId);
 }
 
+// ค่าตั้งสมาร์ทโฮมที่ส่งให้หน้าเว็บ — ไม่มี Access Secret
+function smartHomeDto(b) {
+  const c = SH.config(b);
+  if (!c) return null;
+  return { enabled: !!c.enabled, region: c.region, accessId: `${c.accessId.slice(0, 4)}…${c.accessId.slice(-3)}`, devices: c.devices.map((d) => ({ id: d.id, name: d.name })) };
+}
+
 function googleInfo(b) {
   try { const sa = JSON.parse(b.credentials); return { project: sa.project_id || null, email: sa.client_email || null }; } catch { return { project: null, email: null }; }
 }
@@ -1037,6 +1098,7 @@ function botDto(b) {
     hasKey: !!(b.api_key || b.credentials), // ไม่ส่ง API key / ไฟล์ .json กลับไปที่หน้าเว็บ
     location: b.location,
     search: !!b.search,
+    smarthome: smartHomeDto(b),
     project: b.provider === 'google' ? googleInfo(b).project : null,       // ชื่อโปรเจกต์และอีเมลของ service account ไม่ใช่ความลับ
     clientEmail: b.provider === 'google' ? googleInfo(b).email : null,
     botOrgId: b.org_id,

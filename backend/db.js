@@ -227,6 +227,7 @@ ensureColumn('bots', 'instructions', 'TEXT');
 ensureColumn('bots', 'credentials', 'TEXT');
 ensureColumn('bots', 'location', 'TEXT');
 ensureColumn('bots', 'search', 'INTEGER NOT NULL DEFAULT 0'); // บอท Google: ให้ค้น Google ได้
+ensureColumn('bots', 'smarthome', 'TEXT'); // ค่าตั้งสมาร์ทโฮม (Smart Life / Tuya) ของบอท เป็น JSON
 // บอทที่องค์กรถูกลบไปแล้ว → ลบบัญชีผู้ใช้ของบอทด้วย
 db.exec('DELETE FROM users WHERE is_bot = 1 AND id NOT IN (SELECT user_id FROM bots)');
 

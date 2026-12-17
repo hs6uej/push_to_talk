@@ -79,6 +79,7 @@ export interface Bot extends User {
   model: string | null;      // เฉพาะ OpenAI / Google
   location: string | null;   // เฉพาะ Google (region ของ Vertex AI)
   search: boolean;           // เฉพาะ Google: ค้น Google ได้
+  smarthome: { enabled: boolean; region: string; accessId: string; devices: { id: string; name: string }[] } | null; // Smart Life / Tuya
   project: string | null;
   clientEmail: string | null;
   voice: string | null;

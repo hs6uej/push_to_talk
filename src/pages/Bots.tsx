@@ -1,7 +1,7 @@
 // หน้าจัดการบอท — บอทโต้ตอบด้วยเสียง (OpenAI Realtime, Google Gemini Live หรือ Xiaozhi) ที่เพิ่มลงช่องได้
 import React, { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { PlayIcon, PlusIcon, RefreshCwIcon, SearchCheckIcon, SettingsIcon, Trash2Icon, UploadIcon, XIcon } from 'lucide-react';
+import { PlayIcon, PlugIcon, PlusIcon, RefreshCwIcon, SearchCheckIcon, SettingsIcon, Trash2Icon, UploadIcon, XIcon } from 'lucide-react';
 import { api, Bot, isSuper, Org } from '../lib/api';
 import { store, useStore } from '../lib/store';
 import AvatarEditor from '../components/AvatarEditor';
@@ -340,6 +340,8 @@ const Bots: React.FC = () => {
               </Section>
             )}
 
+            {open.provider !== 'xiaozhi' && <SmartHome bot={open} reload={load} />}
+
             {open.activated && open.enabled && <Section title="ทดสอบเสียง"><TestVoice key={`${open.id}-${open.model}-${open.voice}-${open.location}`} bot={open} /></Section>}
 
             <Section title="การทำงาน">
@@ -534,9 +536,13 @@ const GoogleSettings: React.FC<{ bot: Bot; options: GoogleOptions; placeholder: 
           label="ค้นข้อมูลจาก Google"
           hint="ให้บอทค้นเองเมื่อถูกถามเรื่องสดใหม่ เช่น อากาศ ฝุ่น ราคาทอง ข่าว — ตอบช้าลงเล็กน้อย และมีค่าค้นหาที่บัญชี Google Cloud เมื่อเกินโควตาฟรี"
           checked={bot.search}
+          disabled={!!bot.smarthome?.enabled && bot.smarthome.devices.length > 0}
           onChange={(v) => onSave({ search: v }, v ? 'เปิดการค้น Google แล้ว — กดทดสอบเสียงเพื่อเช็ค' : 'ปิดการค้น Google แล้ว')}
         />
-        <p className="text-xs text-slate-500">บอททุกตัวรู้วันและเวลาปัจจุบัน (เวลาไทย) อยู่แล้ว ไม่ต้องเปิดการค้น</p>
+        <p className="text-xs text-slate-500">
+          บอททุกตัวรู้วันและเวลาปัจจุบัน (เวลาไทย) อยู่แล้ว ไม่ต้องเปิดการค้น
+          {bot.smarthome?.enabled && bot.smarthome.devices.length > 0 ? ' · Google ไม่ให้ใช้การค้นพร้อมกับการสั่งสมาร์ทโฮมในบอทตัวเดียว — บอทนี้ใช้สมาร์ทโฮมอยู่ การค้นจึงถูกปิด (แยกเป็นบอทอีกตัวได้)' : ''}
+        </p>
       </Section>
       <Section title="บุคลิกและคำสั่ง">
         <textarea
@@ -567,6 +573,107 @@ const GoogleSettings: React.FC<{ bot: Bot; options: GoogleOptions; placeholder: 
         </label>
       </Section>
     </>
+  );
+};
+
+interface HomeDevice { id: string; name: string; category: string; product: string; online: boolean; allowed: boolean }
+interface HomeReply { bot: Bot; regions: { id: string; label: string }[]; devices?: HomeDevice[] }
+
+// สมาร์ทโฮม (Smart Life / Tuya): เชื่อมบัญชี เลือกอุปกรณ์ที่บอทสั่งได้ และทดสอบเปิด/ปิด
+const SmartHome: React.FC<{ bot: Bot; reload: () => void }> = ({ bot, reload }) => {
+  const home = bot.smarthome;
+  const [accessId, setAccessId] = useState('');
+  const [secret, setSecret] = useState('');
+  const [devices, setDevices] = useState<HomeDevice[] | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => { setDevices(null); setError(null); }, [bot.id]);
+  const run = async (fn: () => Promise<HomeReply | unknown>, ok?: string) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const r = (await fn()) as HomeReply;
+      if (r && r.devices) setDevices(r.devices);
+      if (ok) store.toast(ok);
+      reload();
+    } catch (e: any) {
+      setError(e.message);
+    }
+    setBusy(false);
+  };
+  const connect = () => run(async () => {
+    const r = await api.post<HomeReply>(`/api/bots/${bot.id}/smarthome`, accessId ? { accessId, secret } : {});
+    setAccessId('');
+    setSecret('');
+    return r;
+  }, accessId ? 'เชื่อม Smart Life แล้ว — ติ๊กเลือกอุปกรณ์ที่ให้บอทสั่งได้' : undefined);
+  const setAllowed = (id: string, on: boolean) => {
+    const ids = (devices || []).filter((d) => (d.id === id ? on : d.allowed)).map((d) => d.id);
+    return run(() => api.patch<HomeReply>(`/api/bots/${bot.id}/smarthome`, { allowed: ids }));
+  };
+  const test = (d: HomeDevice, power: 'on' | 'off') => run(() => api.post(`/api/bots/${bot.id}/smarthome/test`, { deviceId: d.id, power }), `สั่ง${power === 'on' ? 'เปิด' : 'ปิด'} ${d.name} แล้ว`);
+
+  return (
+    <Section title="สมาร์ทโฮม (Smart Life)">
+      {!home && (
+        <>
+          <details className="text-xs text-slate-600 dark:text-slate-300">
+            <summary className="cursor-pointer select-none font-medium">วิธีเอา Access ID / Access Secret (ทำครั้งเดียว ราว 10 นาที)</summary>
+            <ol className="list-decimal pl-5 mt-1.5 space-y-1">
+              <li>สมัครและเข้า <a href="https://platform.tuya.com" target="_blank" rel="noreferrer" className="text-emerald-600 underline">platform.tuya.com</a> → Cloud → Development → Create Cloud Project (Industry: Smart Home, Data Center: Singapore)</li>
+              <li>ตอนสร้างให้เลือกบริการ IoT Core และ Smart Home Basic Service (ทดลองใช้ฟรี)</li>
+              <li>เข้าโปรเจกต์ → แท็บ Devices → Link App Account → Add App Account แล้วใช้แอป Smart Life สแกน QR (เมนู ฉัน → ไอคอนสแกนมุมขวาบน)</li>
+              <li>กลับไปแท็บ Overview คัดลอก Access ID และ Access Secret มาวางที่นี่</li>
+            </ol>
+          </details>
+          <div className="grid gap-2 sm:grid-cols-2">
+            <input value={accessId} onChange={(e) => setAccessId(e.target.value)} placeholder="Access ID / Client ID" autoComplete="off" className={`${inputCls} font-mono`} aria-label="Tuya Access ID" />
+            <input type="password" value={secret} onChange={(e) => setSecret(e.target.value)} placeholder="Access Secret / Client Secret" autoComplete="off" className={`${inputCls} font-mono`} aria-label="Tuya Access Secret" />
+          </div>
+          <button className={btnGhost} disabled={busy || !accessId.trim() || !secret.trim()} onClick={connect}>
+            <PlugIcon className="w-4 h-4" /> {busy ? 'กำลังเชื่อม... (หา data center ให้อัตโนมัติ)' : 'เชื่อม Smart Life'}
+          </button>
+        </>
+      )}
+      {home && (
+        <>
+          <Toggle
+            label="ให้บอทสั่งอุปกรณ์ได้"
+            hint={`ทุกคนในช่องที่มีบอทนี้สั่งได้ด้วยเสียง เฉพาะอุปกรณ์ที่ติ๊กไว้ · โปรเจกต์ ${home.accessId} · ${home.region}`}
+            checked={home.enabled}
+            onChange={(v) => run(() => api.patch<HomeReply>(`/api/bots/${bot.id}/smarthome`, { enabled: v }))}
+          />
+          {!devices && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {home.devices.map((d) => <Badge key={d.id} tone="green">{d.name}</Badge>)}
+              {home.devices.length === 0 && <span className="text-sm text-amber-700 dark:text-amber-300">ยังไม่ได้เลือกอุปกรณ์ — บอทยังสั่งอะไรไม่ได้</span>}
+            </div>
+          )}
+          {devices && (
+            <ul className="divide-y dark:divide-slate-800 max-h-72 overflow-y-auto rounded-lg border border-slate-200 dark:border-slate-800">
+              {devices.map((d) => (
+                <li key={d.id} className="flex items-center gap-2 px-2.5 py-1.5">
+                  <input type="checkbox" className="w-4 h-4 accent-emerald-600" checked={d.allowed} disabled={busy} onChange={(e) => setAllowed(d.id, e.target.checked)} aria-label={`ให้บอทสั่ง ${d.name}`} />
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-sm truncate">{d.name}</span>
+                    <span className={`block text-xs ${d.online ? 'text-emerald-600' : 'text-slate-400'}`}>{d.online ? 'ออนไลน์' : 'ออฟไลน์'}{d.product ? ` · ${d.product}` : ''}</span>
+                  </span>
+                  <button className="text-xs px-2 py-1 rounded border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800" disabled={busy} onClick={() => test(d, 'on')}>เปิด</button>
+                  <button className="text-xs px-2 py-1 rounded border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800" disabled={busy} onClick={() => test(d, 'off')}>ปิด</button>
+                </li>
+              ))}
+              {devices.length === 0 && <li className="px-3 py-3 text-sm text-slate-500">ไม่พบอุปกรณ์ — ตรวจว่าได้ Link App Account ในโปรเจกต์ Tuya แล้ว และบัญชี Smart Life มีอุปกรณ์อยู่</li>}
+            </ul>
+          )}
+          <div className="flex flex-wrap items-center gap-2">
+            <button className={btnGhost} disabled={busy} onClick={connect}><RefreshCwIcon className="w-4 h-4" /> {busy ? 'กำลังโหลด...' : devices ? 'โหลดรายการใหม่' : 'เลือกอุปกรณ์ / ทดสอบ'}</button>
+            <button className="text-xs text-slate-500 hover:text-red-600 underline" disabled={busy} onClick={() => confirm('ยกเลิกการเชื่อม Smart Life ของบอทนี้?') && run(async () => { await api.del(`/api/bots/${bot.id}/smarthome`); setDevices(null); }, 'ยกเลิกการเชื่อมแล้ว')}>ยกเลิกการเชื่อม</button>
+          </div>
+          <p className="text-xs text-slate-500">ชื่อที่บอทใช้เรียกคือชื่ออุปกรณ์ในแอป Smart Life — ตั้งชื่อให้พูดง่าย เช่น “ไฟหน้าบ้าน” แล้วกดโหลดรายการใหม่</p>
+        </>
+      )}
+      {error && <p className="text-xs text-red-600">{error}</p>}
+    </Section>
   );
 };
 
