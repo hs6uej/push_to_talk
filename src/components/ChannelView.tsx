@@ -289,6 +289,17 @@ const ChannelView: React.FC<Props> = ({ channelId, embedded }) => {
       {/* ข้อความ */}
       <div ref={listRef} onScroll={onScroll} className="flex-1 min-h-0 overflow-y-auto px-3 sm:px-6 py-3 space-y-1.5">
         {thread?.loading && <p className="text-center text-xs text-slate-400 py-2">กำลังโหลด...</p>}
+        {ch.radio && (
+          <div className="sticky top-0 z-10 mx-auto w-fit max-w-full flex items-center gap-2 text-xs text-amber-900 dark:text-amber-100 bg-amber-100 dark:bg-amber-500/20 rounded-full pl-3 pr-1 py-1 shadow-sm">
+            <span className="truncate">📻 กำลังเล่นวิทยุ: <b>{ch.radio}</b></span>
+            <button
+              className="shrink-0 rounded-full bg-amber-600 hover:bg-amber-700 text-white px-2.5 py-0.5"
+              onClick={() => api.post(`/api/channels/${channelId}/radio/stop`).catch((e) => store.toast(e.message, 'error'))}
+            >
+              ปิด
+            </button>
+          </div>
+        )}
         {ch.historyFrom !== 0 && !thread?.hasMore && (
           <p className="mx-auto w-fit text-center text-[11px] text-slate-500 bg-slate-200/70 dark:bg-slate-800 rounded-full px-3 py-1">
             {ch.historyFrom > 0

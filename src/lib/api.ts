@@ -79,6 +79,8 @@ export interface Bot extends User {
   model: string | null;      // เฉพาะ OpenAI / Google
   location: string | null;   // เฉพาะ Google (region ของ Vertex AI)
   search: boolean;           // เฉพาะ Google: ค้น Google ได้
+  radio: boolean;            // เปิดวิทยุ FM ออนไลน์ในช่องได้
+  toolsOn: boolean;          // มีคำสั่ง (สมาร์ทโฮม/วิทยุ) เปิดใช้อยู่
   smarthome: { enabled: boolean; region: string; accessId: string; devices: { id: string; name: string }[] } | null; // Smart Life / Tuya
   project: string | null;
   clientEmail: string | null;
@@ -166,6 +168,7 @@ export interface Channel {
   visibility: 'public' | 'private' | 'org';
   emergency: boolean;
   echo: boolean; // ช่องทดสอบเสียง: เล่นเสียงที่เพิ่งพูดกลับให้ตัวเอง
+  radio?: string | null; // ชื่อสถานีวิทยุ FM ที่กำลังเล่นในช่อง
   avatar: string | null;
   orgId: number | null;
   orgName: string | null;

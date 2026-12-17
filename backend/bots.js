@@ -7,6 +7,18 @@ const crypto = require('crypto');
 const WebSocket = require('ws');
 const jwt = require('jsonwebtoken');
 const SH = require('./smarthome');
+const RADIO = require('./radio');
+
+// คำสั่ง (function) ที่บอทตัวนี้เรียกได้: สมาร์ทโฮม + วิทยุ FM
+const toolDefs = (bot) => (bot ? [...(SH.active(bot) ? SH.TOOLS : []), ...(bot.radio ? RADIO.TOOLS : [])] : []);
+const runTool = (bot, name, args, ctx) => (String(name).startsWith('radio_') ? RADIO.run(bot, name, args, ctx) : SH.run(bot, name, args));
+const openAiTools = (bot) => toolDefs(bot).map((t) => ({ type: 'function', ...t }));
+const upperSchema = (x) => {
+  const o = { ...x, type: String(x.type).toUpperCase() };
+  if (x.properties) o.properties = Object.fromEntries(Object.entries(x.properties).map(([k, v]) => [k, upperSchema(v)]));
+  return o;
+};
+const googleTools = (bot) => [{ functionDeclarations: toolDefs(bot).map((t) => ({ name: t.name, description: t.description, parameters: upperSchema(t.parameters) })) }];
 const OpusScript = require('opusscript');
 const { db, uniqueCode } = require('./db');
 const A = require('./access');
@@ -36,7 +48,7 @@ function nowNote() {
   const time = new Intl.DateTimeFormat('th-TH', { timeZone: BOT_TIMEZONE, hour: '2-digit', minute: '2-digit', hour12: false }).format(d);
   return `[ข้อมูลจากระบบ] ขณะนี้คือ${date} เวลา ${time} น. ตามเวลาประเทศไทย ใช้ข้อมูลนี้เมื่อถูกถามวัน เวลา หรือเรื่องที่ต้องรู้วันเวลาปัจจุบัน และถือว่าถูกต้องกว่าความจำของคุณ`;
 }
-const withNow = (bot) => [bot.instructions || DEFAULT_INSTRUCTIONS, nowNote(), SH.note(bot)].filter(Boolean).join('\n\n');
+const withNow = (bot) => [bot.instructions || DEFAULT_INSTRUCTIONS, nowNote(), SH.note(bot), RADIO.note(bot)].filter(Boolean).join('\n\n');
 
 const GOOGLE_TOKEN_URL = process.env.GOOGLE_TOKEN_URL || 'https://oauth2.googleapis.com/token';
 const GOOGLE_LIVE_WS_URL = process.env.GOOGLE_LIVE_WS_URL || ''; // ว่าง = wss://{location}-aiplatform.googleapis.com/...
@@ -635,7 +647,7 @@ class OpenAiSession extends BaseSession {
               type: 'realtime',
               output_modalities: ['audio'],
               instructions: withNow(bot),
-              ...(SH.active(bot) ? { tools: SH.openAiTools(), tool_choice: 'auto' } : {}),
+              ...(toolDefs(bot).length ? { tools: openAiTools(bot), tool_choice: 'auto' } : {}),
               audio: {
                 input: { format: { type: 'audio/pcm', rate: OPENAI_RATE }, turn_detection: null },
                 output: { format: { type: 'audio/pcm', rate: OPENAI_RATE }, voice: bot.voice || OPENAI_VOICES[0] },
@@ -718,7 +730,8 @@ class OpenAiSession extends BaseSession {
   async runTools(calls) {
     const turn = this.turn;
     const bot = getBot(this.userId);
-    const outs = await Promise.all(calls.map((c) => SH.run(bot, c.name, c.arguments)));
+    const ctx = { channelId: turn && !this.capture ? turn.channelId : null };
+    const outs = await Promise.all(calls.map((c) => runTool(bot, c.name, c.arguments, ctx)));
     calls.forEach((c, i) => this.sendJson({ type: 'conversation.item.create', item: { type: 'function_call_output', call_id: c.call_id, output: JSON.stringify(outs[i]) } }));
     if (this.turn === turn && turn && !turn.listening) this.sendJson({ type: 'response.create' }); // ยังอยู่ในรอบเดิม (ไม่ถูกแทรก) → ให้ตอบผล
   }
@@ -796,7 +809,7 @@ class GoogleSession extends BaseSession {
     };
     // Google ไม่ให้ใช้การค้นกับคำสั่ง (function) ในเซสชันเดียวกัน — ถ้าเชื่อมสมาร์ทโฮมไว้ให้ใช้คำสั่งสมาร์ทโฮม
     if (variant !== 'bare') {
-      if (SH.active(bot)) setup.tools = SH.googleTools();
+      if (toolDefs(bot).length) setup.tools = googleTools(bot);
       else if (bot.search) setup.tools = [{ googleSearch: {} }]; // ค้นฝั่งเซิร์ฟเวอร์ของ Google เอง ไม่ต้องตอบ tool call
     }
     if (variant !== 'minimal' && variant !== 'bare') {
@@ -820,7 +833,7 @@ class GoogleSession extends BaseSession {
     this.ready = (async () => {
       const bot = getBot(this.userId);
       const variants = this.bare ? ['bare'] : this.minimal ? ['minimal'] : [...(this.handle ? ['resume'] : []), 'full', 'minimal'];
-      if (bot && (bot.search || SH.active(bot)) && !this.bare) variants.push('bare');
+      if (bot && (bot.search || toolDefs(bot).length) && !this.bare) variants.push('bare');
       if (!bot || !bot.credentials) throw new Error('ยังไม่ได้อัปโหลดไฟล์ .json');
       const sa = parseServiceAccount(bot.credentials);
       const token = await googleAccessToken(sa);
@@ -831,7 +844,7 @@ class GoogleSession extends BaseSession {
           if (variant === 'minimal' || variant === 'bare') this.minimal = true;
           if (variant === 'bare') {
             this.bare = true;
-            setError(this.userId, `Google ไม่รับ${SH.active(bot) ? 'คำสั่งสมาร์ทโฮม' : 'การค้นหา'}กับรุ่น/location นี้ — บอทยังคุยได้แต่${SH.active(bot) ? 'สั่งอุปกรณ์ไม่ได้' : 'ไม่ค้นข้อมูลสด'} (${lastErr ? lastErr.message : ''})`);
+            setError(this.userId, `Google ไม่รับ${toolDefs(bot).length ? 'คำสั่งสมาร์ทโฮม/วิทยุ' : 'การค้นหา'}กับรุ่น/location นี้ — บอทยังคุยได้แต่${toolDefs(bot).length ? 'สั่งอุปกรณ์หรือเปิดวิทยุไม่ได้' : 'ไม่ค้นข้อมูลสด'} (${lastErr ? lastErr.message : ''})`);
           }
           return;
         } catch (e) {
@@ -988,7 +1001,8 @@ class GoogleSession extends BaseSession {
     const mine = this.accept; // false = คำสั่งของรอบที่ถูกแทรกไปแล้ว (ยังทำและตอบกลับ แต่ไม่ยุ่งกับรอบปัจจุบัน)
     if (mine) { this.toolsRunning += 1; this.toolUsed = true; clearTimeout(this.toolTimer); }
     const bot = getBot(this.userId);
-    const outs = await Promise.all(calls.map((c) => SH.run(bot, c.name, c.args)));
+    const ctx = { channelId: this.turn && !this.capture ? this.turn.channelId : null };
+    const outs = await Promise.all(calls.map((c) => runTool(bot, c.name, c.args, ctx)));
     if (this.ws === ws) this.sendJson({ toolResponse: { functionResponses: calls.map((c, i) => ({ id: c.id, name: c.name, response: outs[i] })) } });
     if (mine && gen === this.replyGen) {
       this.toolsRunning -= 1;
@@ -1026,6 +1040,7 @@ const botsIn = (channelId) => db.prepare(`SELECT b.* FROM bots b
 const listening = new Map(); // channelId -> Session[] ที่กำลังฟังคนพูดอยู่
 
 function init() {
+  RADIO.init();
   rt.setHooks({
     onlineIds: () => db.prepare('SELECT b.user_id FROM bots b JOIN users u ON u.id = b.user_id WHERE b.enabled = 1 AND b.activated = 1 AND u.disabled = 0').all().map((r) => r.user_id),
     talkStart(channelId, user) {
@@ -1098,6 +1113,8 @@ function botDto(b) {
     hasKey: !!(b.api_key || b.credentials), // ไม่ส่ง API key / ไฟล์ .json กลับไปที่หน้าเว็บ
     location: b.location,
     search: !!b.search,
+    radio: !!b.radio,
+    toolsOn: toolDefs(b).length > 0, // มีคำสั่ง (สมาร์ทโฮม/วิทยุ) — บอท Google จะใช้การค้นพร้อมกันไม่ได้
     smarthome: smartHomeDto(b),
     project: b.provider === 'google' ? googleInfo(b).project : null,       // ชื่อโปรเจกต์และอีเมลของ service account ไม่ใช่ความลับ
     clientEmail: b.provider === 'google' ? googleInfo(b).email : null,

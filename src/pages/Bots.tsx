@@ -348,6 +348,14 @@ const Bots: React.FC = () => {
               <div className="divide-y dark:divide-slate-800 -my-1">
                 <Toggle label="เปิดใช้งาน" hint="ปิดแล้วบอทจะไม่ฟังและไม่ตอบในทุกช่อง" checked={open.enabled} onChange={(v) => save(open)({ enabled: v })} />
                 <Toggle label="ตอบข้อความพิมพ์ด้วย" hint="ข้อความที่พิมพ์ในช่องก็ส่งให้บอทตอบ (ตอบกลับเป็นเสียง)" checked={open.replyText} onChange={(v) => save(open)({ replyText: v })} />
+                {open.provider !== 'xiaozhi' && (
+                  <Toggle
+                    label="เปิดวิทยุ FM ออนไลน์ได้"
+                    hint="สั่งด้วยเสียง เช่น “เปิดวิทยุ Cool Fahrenheit”, “เปลี่ยนเป็นกรีนเวฟ”, “ปิดวิทยุ” — วิทยุเล่นเป็นเสียงพื้นหลังของช่อง และหลบให้เมื่อมีคนพูด"
+                    checked={open.radio}
+                    onChange={(v) => save(open)({ radio: v }, v ? 'เปิดให้บอทสั่งวิทยุ FM ได้แล้ว' : undefined)}
+                  />
+                )}
               </div>
             </Section>
 
@@ -536,12 +544,12 @@ const GoogleSettings: React.FC<{ bot: Bot; options: GoogleOptions; placeholder: 
           label="ค้นข้อมูลจาก Google"
           hint="ให้บอทค้นเองเมื่อถูกถามเรื่องสดใหม่ เช่น อากาศ ฝุ่น ราคาทอง ข่าว — ตอบช้าลงเล็กน้อย และมีค่าค้นหาที่บัญชี Google Cloud เมื่อเกินโควตาฟรี"
           checked={bot.search}
-          disabled={!!bot.smarthome?.enabled && bot.smarthome.devices.length > 0}
+          disabled={bot.toolsOn}
           onChange={(v) => onSave({ search: v }, v ? 'เปิดการค้น Google แล้ว — กดทดสอบเสียงเพื่อเช็ค' : 'ปิดการค้น Google แล้ว')}
         />
         <p className="text-xs text-slate-500">
           บอททุกตัวรู้วันและเวลาปัจจุบัน (เวลาไทย) อยู่แล้ว ไม่ต้องเปิดการค้น
-          {bot.smarthome?.enabled && bot.smarthome.devices.length > 0 ? ' · Google ไม่ให้ใช้การค้นพร้อมกับการสั่งสมาร์ทโฮมในบอทตัวเดียว — บอทนี้ใช้สมาร์ทโฮมอยู่ การค้นจึงถูกปิด (แยกเป็นบอทอีกตัวได้)' : ''}
+          {bot.toolsOn ? ' · Google ไม่ให้ใช้การค้นพร้อมกับคำสั่งสมาร์ทโฮม/วิทยุ FM ในบอทตัวเดียว — บอทนี้เปิดคำสั่งอยู่ การค้นจึงถูกปิด (แยกเป็นบอทอีกตัวได้)' : ''}
         </p>
       </Section>
       <Section title="บุคลิกและคำสั่ง">

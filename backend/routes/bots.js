@@ -289,6 +289,10 @@ router.patch('/bots/:id', H.auth, async (req, res) => {
     if (!b.enabled) B.dropSession(bot.user_id);
   }
   if (b.replyText !== undefined) db.prepare('UPDATE bots SET reply_text = ? WHERE user_id = ?').run(b.replyText ? 1 : 0, bot.user_id);
+  if (b.radio !== undefined && bot.provider !== 'xiaozhi') {
+    db.prepare('UPDATE bots SET radio = ? WHERE user_id = ?').run(b.radio ? 1 : 0, bot.user_id);
+    B.dropSession(bot.user_id); // คำสั่งวิทยุอยู่ในค่าตั้งของการเชื่อมต่อ
+  }
   if (bot.provider === 'openai' || bot.provider === 'google') {
     const f = bot.provider === 'openai' ? openAiFields(b, { requireKey: false }) : googleFields(b, { requireKey: false });
     if (f.error) return res.status(400).json({ error: f.error });

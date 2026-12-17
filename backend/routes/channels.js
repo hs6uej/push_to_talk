@@ -347,4 +347,12 @@ router.delete('/messages/:id', H.auth, (req, res) => {
   res.json({ ok: true });
 });
 
+// ปิดวิทยุ FM ที่กำลังเล่นในช่อง — สมาชิกของช่องกดได้
+router.post('/channels/:id/radio/stop', H.auth, (req, res) => {
+  const id = Number(req.params.id);
+  if (!A.memberIds(id).includes(req.user.id) && !A.isSuper(req.user)) return res.status(403).json({ error: 'เฉพาะสมาชิกของช่อง' });
+  require('../radio').stop(id, `${req.user.display_name} ปิดวิทยุ`);
+  res.json({ ok: true });
+});
+
 module.exports = { router };

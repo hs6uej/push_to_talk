@@ -130,6 +130,7 @@ function channelsForUser(user) {
       visibility: c.visibility,
       emergency: !!c.emergency,
       echo: !!c.echo,
+      radio: hook('radioOf', c.id) || null, // ชื่อสถานีวิทยุที่กำลังเล่นในช่อง
       orgId: c.org_id,
       orgName: c.org_id ? (A.getOrg(c.org_id) || {}).name || null : null,
       isDefault: !!c.is_default,
@@ -578,4 +579,5 @@ module.exports = {
   init, sendToUser, sendToChannel, scheduleChannels, channelsForUser, addMessage,
   refreshUser, kickUser, closeChannel, broadcastAlert, onlineMap, broadcastPresence,
   setHooks, beginServerTalk, setTranscript, wavHeader, isBusy: (channelId) => speakers.has(channelId),
+  relayAudio, hasAudience: (channelId) => [...channelAudience(channelId)].some((c) => c.readyState === WebSocket.OPEN),
 };

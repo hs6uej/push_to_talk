@@ -23,6 +23,9 @@ ENV NODE_ENV=production \
     DATA_DIR=/data \
     STATIC_DIR=/app/public
 WORKDIR /app
+# ffmpeg ใช้ถอดเสียงสตรีมวิทยุ FM ออนไลน์
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
 COPY --from=api-deps /app/node_modules ./node_modules
 COPY backend/package.json backend/*.js ./
 COPY backend/routes ./routes
