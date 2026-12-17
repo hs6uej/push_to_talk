@@ -62,7 +62,7 @@ router.get('/channels/:id', H.auth, (req, res) => {
     : [];
   res.json({
     channel: {
-      id: ch.id, name: ch.name, description: ch.description, type: ch.type, visibility: ch.visibility, emergency: !!ch.emergency,
+      id: ch.id, name: ch.name, description: ch.description, type: ch.type, visibility: ch.visibility, emergency: !!ch.emergency, echo: !!ch.echo,
       createdAt: ch.created_at, avatar: A.avatarUrl(ch.avatar), orgId: ch.org_id, orgName: org ? org.name : null, isDefault: !!ch.is_default,
     },
     canManage,
@@ -90,8 +90,9 @@ router.patch('/channels/:id', H.auth, (req, res) => {
     const v = b.visibility === 'private' ? 'private' : ch.org_id ? 'org' : 'public';
     db.prepare('UPDATE channels SET visibility = ? WHERE id = ?').run(v, ch.id);
   }
-  if (b.emergency !== undefined || b.isDefault !== undefined) {
+  if (b.emergency !== undefined || b.isDefault !== undefined || b.echo !== undefined) {
     if (!orgAdmin) return res.status(403).json({ error: ch.org_id ? 'เฉพาะแอดมินองค์กรตั้งค่านี้ได้' : 'เฉพาะ Super admin ตั้งค่านี้ได้' });
+    if (b.echo !== undefined) db.prepare('UPDATE channels SET echo = ? WHERE id = ?').run(b.echo ? 1 : 0, ch.id);
     if (b.emergency !== undefined) db.prepare('UPDATE channels SET emergency = ? WHERE id = ?').run(b.emergency ? 1 : 0, ch.id);
     if (b.isDefault !== undefined) {
       db.prepare('UPDATE channels SET is_default = ? WHERE id = ?').run(b.isDefault ? 1 : 0, ch.id);
@@ -181,10 +182,12 @@ router.post('/channels/:id/members', H.auth, (req, res) => {
   if (!A.canManage(req.user, ch)) return res.status(403).json({ error: 'ไม่มีสิทธิ์จัดการสมาชิก' });
   const target = db.prepare('SELECT * FROM users WHERE username = ? OR id = ?').get(String(req.body?.username || ''), Number(req.body?.userId) || -1);
   if (!target || target.disabled) return res.status(404).json({ error: 'ไม่พบผู้ใช้' });
-  if (ch.org_id ? A.activeOrgId(target) !== ch.org_id : !A.hasExternal(target) || !A.canSeeUser(req.user, target)) {
+  if (target.is_bot) {
+    if (!A.botAllowedIn(target, ch)) return res.status(403).json({ error: 'บอทนี้ใช้ได้เฉพาะช่องขององค์กรที่เป็นเจ้าของบอท' });
+  } else if (ch.org_id ? A.activeOrgId(target) !== ch.org_id : !A.hasExternal(target) || !A.canSeeUser(req.user, target)) {
     return res.status(403).json({ error: ch.org_id ? 'เพิ่มได้เฉพาะสมาชิกขององค์กรนี้' : 'ผู้ใช้นี้เข้ากลุ่มสาธารณะไม่ได้' });
   }
-  const role = MEMBER_ROLES.includes(req.body?.role) && req.body.role !== 'owner' ? req.body.role : 'member';
+  const role = target.is_bot ? 'member' : MEMBER_ROLES.includes(req.body?.role) && req.body.role !== 'owner' ? req.body.role : 'member';
   addMember.run(ch.id, target.id, role, Date.now());
   db.prepare("UPDATE join_requests SET status = 'approved', decided_by = ?, decided_at = ? WHERE kind = 'channel' AND channel_id = ? AND user_id = ? AND status = 'pending'")
     .run(H.displayName(req.user), Date.now(), ch.id, target.id);
@@ -280,6 +283,7 @@ router.post('/channels/:id/messages', H.auth, (req, res) => {
   const text = H.cleanText(b.text, 4000);
   if (!text) return res.status(400).json({ error: 'ข้อความว่าง' });
   res.json({ message: rt.addMessage({ ...base, kind: 'text', text }) });
+  if (!ch.echo) require('../bots').onText(ch.id, req.user, text);
 });
 
 router.post('/channels/:id/images', H.auth, express.raw({ type: Object.keys(H.IMAGE_TYPES), limit: H.MAX_IMAGE_BYTES }), (req, res) => {

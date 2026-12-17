@@ -67,9 +67,25 @@ export interface User {
   role: Role;
   status: Status;
   avatar: string | null;
+  isBot?: boolean;
   orgId: number | null;
   orgName: string | null;
   orgRole: OrgRole | null;
+}
+
+// บอท Xiaozhi (id = id ผู้ใช้ของบอท)
+export interface Bot extends User {
+  botOrgId: number | null; // null = บอทส่วนกลาง
+  botOrgName: string | null;
+  activated: boolean;
+  activationCode: string | null;
+  enabled: boolean;
+  replyText: boolean;
+  lastError: string | null;
+  lastActive: number | null;
+  createdAt: number;
+  busy: boolean;
+  channels: { id: number; name: string }[];
 }
 
 // ข้อมูลของตัวเอง
@@ -139,6 +155,7 @@ export interface Channel {
   type: 'channel' | 'direct';
   visibility: 'public' | 'private' | 'org';
   emergency: boolean;
+  echo: boolean; // ช่องทดสอบเสียง: เล่นเสียงที่เพิ่งพูดกลับให้ตัวเอง
   avatar: string | null;
   orgId: number | null;
   orgName: string | null;
@@ -161,7 +178,7 @@ export interface ChannelMember extends User {
 }
 
 export interface ChannelDetail {
-  channel: Pick<Channel, 'id' | 'name' | 'description' | 'type' | 'visibility' | 'emergency' | 'avatar' | 'orgId' | 'orgName' | 'isDefault'> & { createdAt: number };
+  channel: Pick<Channel, 'id' | 'name' | 'description' | 'type' | 'visibility' | 'emergency' | 'echo' | 'avatar' | 'orgId' | 'orgName' | 'isDefault'> & { createdAt: number };
   canManage: boolean;
   canTalk: boolean;
   isOrgAdmin: boolean;

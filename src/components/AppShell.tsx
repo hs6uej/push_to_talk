@@ -2,7 +2,7 @@
 import React, { useEffect } from 'react';
 import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import {
-  ArchiveIcon, BookOpenIcon, Building2Icon, HeadsetIcon, MapIcon, MessagesSquareIcon, SettingsIcon, ShieldIcon, UsersIcon,
+  ArchiveIcon, BookOpenIcon, BotIcon, Building2Icon, HeadsetIcon, MapIcon, MessagesSquareIcon, SettingsIcon, ShieldIcon, UsersIcon,
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { isOrgAdmin, isStaff, isSuper } from '../lib/api';
@@ -21,7 +21,7 @@ const NAV_STYLES = {
   light: { bar: 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-r border-slate-200 dark:border-slate-800', active: 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300', hover: 'hover:bg-slate-100 dark:hover:bg-slate-800' },
 };
 
-interface NavItem { to: string; label: string; icon: React.FC<{ className?: string }>; staff?: boolean; orgAdmin?: boolean; superOnly?: boolean; mobile?: boolean }
+interface NavItem { to: string; label: string; icon: React.FC<{ className?: string }>; staff?: boolean; orgAdmin?: boolean; superOnly?: boolean; botAdmin?: boolean; mobile?: boolean }
 const NAV: NavItem[] = [
   { to: '/', label: 'ช่อง', icon: MessagesSquareIcon, mobile: true },
   { to: '/contacts', label: 'รายชื่อ', icon: UsersIcon, mobile: true },
@@ -30,6 +30,7 @@ const NAV: NavItem[] = [
   { to: '/vault', label: 'คลังข้อความ', icon: ArchiveIcon, staff: true },
   { to: '/org', label: 'องค์กร', icon: Building2Icon, orgAdmin: true },
   { to: '/admin', label: 'Super admin', icon: ShieldIcon, superOnly: true },
+  { to: '/bots', label: 'บอท', icon: BotIcon, botAdmin: true },
   { to: '/info', label: 'ข้อมูล', icon: BookOpenIcon, mobile: true },
   { to: '/settings', label: 'ตั้งค่า', icon: SettingsIcon, mobile: true },
 ];
@@ -57,7 +58,7 @@ const AppShell: React.FC = () => {
   if (!currentUser) return null;
   const staff = isStaff(currentUser);
   const orgAdmin = isOrgAdmin(currentUser) && !!currentUser.org && currentUser.org.status === 'active';
-  const items = NAV.filter((n) => (!n.staff || staff) && (!n.orgAdmin || orgAdmin) && (!n.superOnly || isSuper(currentUser)));
+  const items = NAV.filter((n) => (!n.staff || staff) && (!n.orgAdmin || orgAdmin) && (!n.superOnly || isSuper(currentUser)) && (!n.botAdmin || orgAdmin || isSuper(currentUser)));
   const path = location.pathname;
   const inChannel = path.startsWith('/c/');
   // แผงรายการด้านซ้าย (จอใหญ่) แสดงเฉพาะหน้าช่อง/รายชื่อ

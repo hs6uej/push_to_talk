@@ -147,6 +147,7 @@ router.delete('/admin/orgs/:id', H.auth, H.superOnly, (req, res) => {
   const avatars = db.prepare('SELECT avatar FROM channels WHERE org_id = ? AND avatar IS NOT NULL').all(org.id);
   db.transaction(() => {
     db.prepare("UPDATE users SET org_id = NULL, org_status = NULL, org_role = 'member' WHERE org_id = ?").run(org.id);
+    db.prepare('DELETE FROM users WHERE is_bot = 1 AND id IN (SELECT user_id FROM bots WHERE org_id = ?)').run(org.id); // บอทขององค์กร
     db.prepare('DELETE FROM orgs WHERE id = ?').run(org.id);
   })();
   H.removeAvatar(org.avatar);
@@ -162,7 +163,7 @@ router.delete('/admin/orgs/:id', H.auth, H.superOnly, (req, res) => {
 // ---------- Super admin: ผู้ใช้ทั้งหมด ----------
 router.get('/admin/users', H.auth, H.superOnly, (req, res) => {
   const online = rt.onlineMap();
-  const users = db.prepare('SELECT u.*, o.name AS org_name FROM users u LEFT JOIN orgs o ON o.id = u.org_id ORDER BY u.id').all();
+  const users = db.prepare('SELECT u.*, o.name AS org_name FROM users u LEFT JOIN orgs o ON o.id = u.org_id WHERE u.is_bot = 0 ORDER BY u.id').all();
   res.json({
     users: users.map((u) => ({
       ...A.publicUser(u), disabled: !!u.disabled, createdAt: u.created_at, lastSeen: u.last_seen, online: !!online[u.id],

@@ -12,6 +12,7 @@ import Settings from './pages/Settings';
 import OrgConsole from './pages/OrgConsole';
 import InvitePage from './pages/InvitePage';
 import Info from './pages/Info';
+import Bots from './pages/Bots';
 import AppShell from './components/AppShell';
 import { useAuth } from './contexts/AuthContext';
 import { isOrgAdmin, isStaff, isSuper } from './lib/api';
@@ -48,6 +49,7 @@ export function AppRouter() {
           <Route path="/dispatch" element={<RoleGate need="staff"><Dispatch /></RoleGate>} />
           <Route path="/vault" element={<RoleGate need="staff"><Vault /></RoleGate>} />
           <Route path="/org" element={<RoleGate need="orgAdmin"><OrgConsole /></RoleGate>} />
+          <Route path="/bots" element={<RoleGate need="orgAdmin"><Bots /></RoleGate>} />
           <Route path="/admin" element={<RoleGate need="super"><Admin /></RoleGate>} />
         </Route>
         <Route path="*" element={<Navigate to="/" replace />} />

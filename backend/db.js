@@ -196,6 +196,31 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_channels_org ON channels(org_id);
 `);
 
+// ---------- ช่อง Echo + บอท (Xiaozhi) ----------
+ensureColumn('channels', 'echo', 'INTEGER NOT NULL DEFAULT 0');        // ช่องทดสอบเสียง: เล่นเสียงที่เพิ่งพูดกลับให้ผู้พูดเอง
+ensureColumn('users', 'is_bot', 'INTEGER NOT NULL DEFAULT 0');
+db.exec(`
+  CREATE TABLE IF NOT EXISTS bots (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    org_id INTEGER REFERENCES orgs(id) ON DELETE CASCADE,   -- NULL = บอทส่วนกลาง (ใช้ได้ทุกช่อง)
+    provider TEXT NOT NULL DEFAULT 'xiaozhi',
+    device_id TEXT NOT NULL,                       -- MAC จำลองของ "อุปกรณ์" ที่ผูกกับ agent ใน xiaozhi.me
+    client_id TEXT NOT NULL,
+    ws_url TEXT,
+    ws_token TEXT,
+    activation_code TEXT,                          -- รหัส 6 หลักที่ต้องกรอกใน xiaozhi.me (Add Device)
+    activated INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    reply_text INTEGER NOT NULL DEFAULT 1,         -- ตอบข้อความพิมพ์ด้วย
+    last_error TEXT,
+    last_active INTEGER,
+    created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    created_at INTEGER NOT NULL
+  );
+`);
+// บอทที่องค์กรถูกลบไปแล้ว → ลบบัญชีผู้ใช้ของบอทด้วย
+db.exec('DELETE FROM users WHERE is_bot = 1 AND id NOT IN (SELECT user_id FROM bots)');
+
 // รหัสสุ่มอ่านง่าย (ไม่มี 0/O/1/I)
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 function randomCode(len = 8) {
@@ -229,10 +254,10 @@ function audit(user, action, detail, ip, orgId) {
 }
 
 // สร้างช่องพร้อมรหัสเชิญ
-function createChannel({ name, description = '', visibility = 'public', orgId = null, emergency = 0, isDefault = 0, createdBy = null }) {
-  const info = db.prepare(`INSERT INTO channels (name, description, visibility, org_id, emergency, is_default, invite_code, created_by, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-    .run(name, description, visibility, orgId, emergency ? 1 : 0, isDefault ? 1 : 0, uniqueCode('channels', 'invite_code'), createdBy, Date.now());
+function createChannel({ name, description = '', visibility = 'public', orgId = null, emergency = 0, isDefault = 0, echo = 0, createdBy = null }) {
+  const info = db.prepare(`INSERT INTO channels (name, description, visibility, org_id, emergency, is_default, echo, invite_code, created_by, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run(name, description, visibility, orgId, emergency ? 1 : 0, isDefault ? 1 : 0, echo ? 1 : 0, uniqueCode('channels', 'invite_code'), createdBy, Date.now());
   return info.lastInsertRowid;
 }
 
@@ -257,6 +282,13 @@ function seed() {
     db.prepare("UPDATE channels SET is_default = 1 WHERE org_id IS NULL AND type = 'channel' AND id = (SELECT MIN(id) FROM channels WHERE org_id IS NULL AND type = 'channel' AND emergency = 0)").run();
     db.prepare("UPDATE channels SET is_default = 1 WHERE org_id IS NULL AND emergency = 1").run();
     db.prepare("INSERT INTO meta (key, value) VALUES ('public_defaults_migrated', '1')").run();
+  }
+  // ทำครั้งเดียว: ช่อง Echo สาธารณะสำหรับทดสอบเสียงตัวเอง (ลบ/แก้ได้ภายหลัง)
+  if (!db.prepare("SELECT 1 FROM meta WHERE key = 'echo_channel_seeded'").get()) {
+    if (!db.prepare('SELECT 1 FROM channels WHERE echo = 1').get()) {
+      createChannel({ name: 'Echo ทดสอบเสียง', description: 'กดพูดแล้วปล่อย ระบบจะเล่นเสียงของคุณกลับให้ฟัง (คนอื่นไม่ได้ยิน)', isDefault: 1, echo: 1 });
+    }
+    db.prepare("INSERT INTO meta (key, value) VALUES ('echo_channel_seeded', '1')").run();
   }
 }
 seed();

@@ -19,6 +19,18 @@ const lastTrackAt = new Map(); // userId -> ts ของจุดเส้นท
 
 const send = (ws, msg) => ws.readyState === WebSocket.OPEN && ws.send(JSON.stringify(msg));
 
+// จุดเชื่อมกับบอท (bots.js ลงทะเบียนผ่าน setHooks): talkStart / talkAudio / talkEnd / onlineIds
+const hooks = {};
+const setHooks = (h) => Object.assign(hooks, h);
+function hook(name, ...args) {
+  try {
+    return hooks[name] ? hooks[name](...args) : undefined;
+  } catch (e) {
+    console.error(`bot hook ${name}:`, e.message);
+    return undefined;
+  }
+}
+
 function socketsOf(userId) {
   return byUser.get(userId) || new Set();
 }
@@ -67,6 +79,8 @@ function onlineMap() {
   for (const [uid, set] of byUser) {
     if (set.size) out[uid] = [...set][0].user.status;
   }
+  // บอทที่พร้อมใช้งานถือว่าออนไลน์เสมอ
+  for (const id of hook('onlineIds') || []) out[id] = 'available';
   return out;
 }
 
@@ -115,6 +129,7 @@ function channelsForUser(user) {
       type: c.type,
       visibility: c.visibility,
       emergency: !!c.emergency,
+      echo: !!c.echo,
       orgId: c.org_id,
       orgName: c.org_id ? (A.getOrg(c.org_id) || {}).name || null : null,
       isDefault: !!c.is_default,
@@ -210,7 +225,7 @@ function endTalk(channelId) {
   if (!sp) return;
   clearTimeout(sp.timer);
   speakers.delete(channelId);
-  sp.ws.talkChannel = null;
+  if (sp.ws) sp.ws.talkChannel = null;
 
   const durationMs = Math.round(sp.bytes / BYTES_PER_MS);
   let message = null;
@@ -219,23 +234,146 @@ function endTalk(channelId) {
     fs.writeFileSync(path.join(AUDIO_DIR, file), Buffer.concat([wavHeader(sp.bytes), ...sp.chunks]));
     message = addMessage({
       channel_id: channelId, user_id: sp.user.id, username: sp.user.display_name || sp.user.username,
-      kind: 'audio', file, duration_ms: durationMs, created_at: sp.startedAt,
+      kind: 'audio', file, duration_ms: durationMs, created_at: sp.startedAt, transcript: sp.transcript || null,
     });
   }
-  send(sp.ws, { type: 'talk-saved', channelId, messageId: message ? message.id : null });
+  if (sp.ws) send(sp.ws, { type: 'talk-saved', channelId, messageId: message ? message.id : null });
   sendToChannel(channelId, { type: 'talk-end', channelId, userId: sp.user.id });
   scheduleChannels();
+  if (sp.server) sp.server.closed(message);
+  else if (!sp.sos) hook('talkEnd', channelId, sp.user, message);
+}
+
+// ส่งเสียงสดให้ผู้ฟังในช่อง — header 4 ไบต์ = channelId เพื่อให้ผู้ฟังรู้ว่าเสียงมาจากช่องไหน
+function audioFrame(channelId, pcm) {
+  const frame = Buffer.allocUnsafe(4 + pcm.length);
+  frame.writeUInt32LE(channelId, 0);
+  pcm.copy(frame, 4);
+  return frame;
+}
+function relayAudio(channelId, pcm, except) {
+  const frame = audioFrame(channelId, pcm);
+  for (const c of channelAudience(channelId)) {
+    if (c !== except && c.readyState === WebSocket.OPEN) c.send(frame, { binary: true });
+  }
+}
+
+// ---------- การพูดจากฝั่งเซิร์ฟเวอร์ (บอท) ----------
+// เสียงจากบอทมาเร็ว/ช้าไม่สม่ำเสมอ จึงปล่อยออกตามเวลาจริง (นำหน้าได้เล็กน้อย) แล้วค่อยจบเมื่อเล่นครบ
+const PACE_LEAD_MS = 250;
+function beginServerTalk(channelId, user, { maxMs = 180000, onClosed } = {}) {
+  if (speakers.has(channelId) || !A.getChannel(channelId)) return null;
+  const queue = [];
+  let playHead = 0;
+  let ending = null;
+  let closed = false;
+  let finished = false;
+  const sp = {
+    ws: null, user, chunks: [], bytes: 0, startedAt: Date.now(), sos: false, transcript: null,
+    timer: setTimeout(() => endTalk(channelId), maxMs),
+    server: {
+      closed(message) {
+        closed = true;
+        clearInterval(tick);
+        if (onClosed) onClosed(message, finished);
+      },
+    },
+  };
+  speakers.set(channelId, sp);
+  sendToChannel(channelId, { type: 'talk-start', channelId, user: A.publicUser(user), sos: false });
+  scheduleChannels();
+  const tick = setInterval(() => {
+    const now = Date.now();
+    while (queue.length && Math.max(playHead, now) - now < PACE_LEAD_MS) {
+      const pcm = queue.shift();
+      playHead = Math.max(playHead, now) + pcm.length / BYTES_PER_MS;
+      sp.chunks.push(pcm);
+      sp.bytes += pcm.length;
+      relayAudio(channelId, pcm);
+    }
+    if (ending && !queue.length && now >= playHead - 80) {
+      finished = true;
+      sp.transcript = ending.transcript || null;
+      endTalk(channelId);
+    }
+  }, 40);
+  return {
+    push(pcm) { if (!closed) queue.push(pcm); },
+    end(opts) { ending = opts || {}; },
+    get closed() { return closed; },
+  };
+}
+
+// ---------- ช่อง Echo ----------
+// อัดเสียงที่ผู้ใช้เพิ่งพูด แล้วเล่นกลับให้ "ผู้พูดคนนั้นคนเดียว" — ไม่ส่งให้คนอื่น ไม่เก็บเป็นข้อความ
+// หลายคนทดสอบพร้อมกันได้ จึงไม่ใช้คิวผู้พูดของช่อง (speakers)
+const ECHO_USER = { id: 0, username: 'echo', displayName: 'Echo (เสียงของคุณ)', role: 'user', status: 'available', avatar: null, isBot: true, orgId: null, orgName: null, orgRole: null };
+const ECHO_DELAY_MS = 500;
+
+function stopEcho(ws) {
+  const e = ws.echo;
+  if (!e) return;
+  clearTimeout(e.timer); // ใช้ได้ทั้ง timeout และ interval
+  ws.echo = null;
+  if (e.recording) send(ws, { type: 'talk-saved', channelId: e.channelId, messageId: null });
+  if (e.playing) send(ws, { type: 'talk-end', channelId: e.channelId, userId: ECHO_USER.id });
+}
+
+function startEcho(ws, ch) {
+  stopEcho(ws);
+  ws.echo = { channelId: ch.id, chunks: [], bytes: 0, recording: true, playing: false, timer: setTimeout(() => endEcho(ws), maxTalkMs()) };
+  send(ws, { type: 'talk-granted', channelId: ch.id, maxMs: maxTalkMs() });
+}
+
+function endEcho(ws) {
+  const e = ws.echo;
+  if (!e || !e.recording) return;
+  clearTimeout(e.timer);
+  e.recording = false;
+  send(ws, { type: 'talk-saved', channelId: e.channelId, messageId: null });
+  if (e.bytes < 300 * BYTES_PER_MS) { ws.echo = null; return; }
+  const pcm = Buffer.concat(e.chunks);
+  e.chunks = null;
+  const step = 100 * BYTES_PER_MS;
+  let off = 0;
+  e.timer = setTimeout(() => {
+    e.playing = true;
+    send(ws, { type: 'talk-start', channelId: e.channelId, user: ECHO_USER, sos: false });
+    const t0 = Date.now();
+    e.timer = setInterval(() => {
+      if (ws.readyState !== WebSocket.OPEN) return stopEcho(ws);
+      const elapsed = Date.now() - t0;
+      while (off < pcm.length && off < (elapsed + PACE_LEAD_MS) * BYTES_PER_MS) {
+        ws.send(audioFrame(e.channelId, pcm.subarray(off, off + step)), { binary: true });
+        off += step;
+      }
+      if (off >= pcm.length && elapsed >= pcm.length / BYTES_PER_MS) stopEcho(ws);
+    }, 40);
+  }, ECHO_DELAY_MS);
+}
+
+function setTranscript(messageId, text, onlyIfEmpty) {
+  const m = db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId);
+  if (!m || !text || (onlyIfEmpty && m.transcript)) return;
+  db.prepare('UPDATE messages SET transcript = ? WHERE id = ?').run(text, m.id);
+  sendToChannel(m.channel_id, { type: 'message-update', message: A.messageDto({ ...m, transcript: text }) });
 }
 
 function startTalk(ws, channelId, sos) {
   const ch = A.getChannel(channelId);
   if (!A.canTalk(ws.user, ch)) return send(ws, { type: 'talk-denied', channelId, reason: 'ไม่มีสิทธิ์พูดในช่องนี้' });
+  if (ch.echo && !sos) {
+    if (ws.talkChannel != null) endTalk(ws.talkChannel);
+    return startEcho(ws, ch);
+  }
+  stopEcho(ws);
   const current = speakers.get(channelId);
   if (current && current.ws !== ws) {
-    if (!sos) {
+    // คนแทรกบอทที่กำลังพูดได้เสมอ; SOS แทรกได้ทุกคน
+    if (!sos && !current.server) {
       return send(ws, { type: 'talk-denied', channelId, reason: `${current.user.display_name || current.user.username} กำลังพูดอยู่` });
     }
-    endTalk(channelId); // SOS แทรกได้ทันที
+    endTalk(channelId);
   }
   if (ws.talkChannel != null) endTalk(ws.talkChannel);
   ws.talkChannel = channelId;
@@ -246,6 +384,7 @@ function startTalk(ws, channelId, sos) {
   send(ws, { type: 'talk-granted', channelId, maxMs: maxTalkMs() });
   sendToChannel(channelId, { type: 'talk-start', channelId, user: A.publicUser(ws.user), sos: !!sos }, ws);
   scheduleChannels();
+  if (!sos) hook('talkStart', channelId, ws.user);
 }
 
 // ---------- ตำแหน่ง ----------
@@ -293,6 +432,7 @@ function init(server, userFromToken) {
     ws.user = user;
     ws.isAlive = true;
     ws.talkChannel = null;
+    ws.echo = null;
     ws.watching = null;
     ws.monitorAll = false;
     ws.on('pong', () => { ws.isAlive = true; });
@@ -309,18 +449,19 @@ function init(server, userFromToken) {
 
     ws.on('message', (data, isBinary) => {
       if (isBinary) {
+        if (ws.echo && ws.echo.recording) {
+          const pcm = Buffer.from(data);
+          ws.echo.chunks.push(pcm);
+          ws.echo.bytes += pcm.length;
+          return;
+        }
         const sp = ws.talkChannel != null && speakers.get(ws.talkChannel);
         if (!sp || sp.ws !== ws) return;
         const pcm = Buffer.from(data);
         sp.chunks.push(pcm);
         sp.bytes += pcm.length;
-        // header 4 ไบต์ = channelId เพื่อให้ผู้ฟังรู้ว่าเสียงมาจากช่องไหน
-        const frame = Buffer.allocUnsafe(4 + pcm.length);
-        frame.writeUInt32LE(ws.talkChannel, 0);
-        pcm.copy(frame, 4);
-        for (const c of channelAudience(ws.talkChannel)) {
-          if (c !== ws && c.readyState === WebSocket.OPEN) c.send(frame, { binary: true });
-        }
+        relayAudio(ws.talkChannel, pcm, ws);
+        if (!sp.sos) hook('talkAudio', ws.talkChannel, pcm);
         return;
       }
 
@@ -340,6 +481,7 @@ function init(server, userFromToken) {
           startTalk(ws, Number(msg.channelId), msg.sos === true);
           break;
         case 'talk-stop':
+          endEcho(ws);
           if (ws.talkChannel != null) endTalk(ws.talkChannel);
           break;
         case 'transcript': {
@@ -364,6 +506,7 @@ function init(server, userFromToken) {
     });
 
     ws.on('close', () => {
+      stopEcho(ws);
       if (ws.talkChannel != null) endTalk(ws.talkChannel);
       const set = byUser.get(user.id);
       set.delete(ws);
@@ -389,8 +532,9 @@ function closeChannel(channelId) {
   const sp = speakers.get(channelId);
   if (sp) {
     clearTimeout(sp.timer);
-    sp.ws.talkChannel = null;
+    if (sp.ws) sp.ws.talkChannel = null;
     speakers.delete(channelId);
+    if (sp.server) sp.server.closed(null);
   }
   for (const ws of wss.clients) {
     if (ws.user) send(ws, { type: 'channel-removed', channelId });
@@ -433,4 +577,5 @@ module.exports = {
   broadcastUser, broadcastConfig, notifyRequests, notifySuper,
   init, sendToUser, sendToChannel, scheduleChannels, channelsForUser, addMessage,
   refreshUser, kickUser, closeChannel, broadcastAlert, onlineMap, broadcastPresence,
+  setHooks, beginServerTalk, setTranscript, isBusy: (channelId) => speakers.has(channelId),
 };

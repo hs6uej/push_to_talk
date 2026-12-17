@@ -13,6 +13,7 @@ services:
       MAX_TALK_SECONDS: ${MAX_TALK_SECONDS:-60}
       ALLOW_REGISTER: ${ALLOW_REGISTER:-true}
       RETENTION_DAYS: ${RETENTION_DAYS:-0}
+      XIAOZHI_OTA_URL: ${XIAOZHI_OTA_URL:-https://api.tenclass.net/xiaozhi/ota/}
     volumes:
       - ptt-data:/data
 

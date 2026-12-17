@@ -296,7 +296,12 @@ const ChannelView: React.FC<Props> = ({ channelId, embedded }) => {
               : 'ไม่แสดงข้อความย้อนหลัง — เข้าร่วมเพื่อรับข้อความต่อจากนี้'}
           </p>
         )}
-        {!thread?.loading && items.length === 0 && (
+        {ch.echo && (
+          <p className="mx-auto w-fit max-w-md text-center text-xs text-sky-800 dark:text-sky-200 bg-sky-100 dark:bg-sky-500/15 rounded-xl px-3 py-2">
+            🔁 ช่อง Echo — กดพูดแล้วปล่อย ระบบจะเล่นเสียงที่คุณเพิ่งพูดกลับให้ฟัง (คนอื่นไม่ได้ยิน และไม่เก็บประวัติ)
+          </p>
+        )}
+        {!thread?.loading && items.length === 0 && !ch.echo && (
           <div className="text-center text-slate-400 mt-12 space-y-1">
             <p className="text-4xl">📻</p>
             <p>ยังไม่มีข้อความในช่องนี้</p>

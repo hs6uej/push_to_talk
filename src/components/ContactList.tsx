@@ -116,6 +116,7 @@ const ContactList: React.FC = () => {
                     <span className="font-semibold truncate">{u.displayName}</span>
                     {u.orgRole === 'admin' && u.sameOrg && <Badge tone="sky">แอดมิน</Badge>}
                     {u.orgRole === 'dispatcher' && u.sameOrg && <Badge tone="sky">ศูนย์สั่งการ</Badge>}
+                    {u.isBot && <Badge tone="sky">บอท</Badge>}
                     {u.orgName && !u.sameOrg && <Badge>{u.orgName}</Badge>}
                   </span>
                   <span className="block text-sm text-slate-500 truncate">

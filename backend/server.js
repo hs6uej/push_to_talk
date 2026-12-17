@@ -21,6 +21,7 @@ app.use('/api', require('./routes/channels').router);
 app.use('/api', require('./routes/orgs').router);
 app.use('/api', require('./routes/safety').router);
 app.use('/api', require('./routes/admin').router);
+app.use('/api', require('./routes/bots').router);
 app.get('/healthz', (req, res) => res.json({ ok: true }));
 app.use('/api', (req, res) => res.status(404).json({ error: 'not found' }));
 
@@ -67,4 +68,5 @@ purgeOld();
 setInterval(purgeOld, 6 * 3600 * 1000);
 
 rt.init(server, H.userFromToken);
+require('./bots').init();
 server.listen(PORT, () => console.log(`PTT server listening on port ${PORT}`));

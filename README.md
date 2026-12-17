@@ -31,12 +31,16 @@
 | แผนที่ GPS | ตำแหน่งทีมแบบ realtime · แบตเตอรี่ / ความเร็ว / เวลาอัปเดต · เส้นทางย้อนหลัง 1/6/24 ชม. |
 | ฉุกเฉิน | ปุ่ม SOS (กดค้าง 1.5 วิ) → แจ้งเตือนไซเรนเต็มจอ + พิกัด + เสียงสด 15 วิ เข้าช่องฉุกเฉิน (แทรกคนที่พูดอยู่ได้) · รับเรื่อง / ปิดเหตุ |
 | Message Vault | ค้นหาทุกข้อความ/คำถอดเสียง ตามช่อง คน ประเภท ช่วงวันที่ · ฟังย้อนหลัง · ส่งออก CSV · ตั้งระยะเวลาเก็บข้อมูล (`RETENTION_DAYS`) |
+| ช่อง Echo | ช่องทดสอบเสียง: กดพูดแล้วปล่อย ระบบเล่นเสียงที่เพิ่งพูดกลับให้ผู้พูดฟังคนเดียว (ไม่ส่งให้คนอื่น ไม่เก็บประวัติ) · เปิด/ปิดได้ที่ "ข้อมูลช่อง" โดย Super admin / แอดมินองค์กร |
+| บอทโต้ตอบ (Xiaozhi) | หน้า "บอท": สร้างบอท → ได้รหัส 6 หลัก → กรอกที่ [xiaozhi.me](https://xiaozhi.me/console/agents) (Add Device) เพื่อผูกกับ agent → เพิ่มบอทลงช่อง · บอทฟังทุกครั้งที่มีคนกดพูด/พิมพ์ในช่อง แล้วตอบเป็นเสียงพร้อมคำถอดเสียง · กดพูดแทรกบอทได้ · คุย 1:1 กับบอทได้จากหน้ารายชื่อ |
 | ศูนย์สั่งการ | เฝ้าฟังทุกช่องพร้อมกัน · คิว SOS · เรียกกลับ (เปิดแชท 1:1) · แผนที่ย่อ · กิจกรรมล่าสุดทุกช่อง |
 | Admin console | Super admin console + คอนโซลแอดมินองค์กร (ดูหัวข้อด้านบน) · ปิดการสมัครเอง (`ALLOW_REGISTER=false`) |
 | ใช้ได้ทุกจอ | มือถือ: แถบเมนูล่าง + ปุ่มพูดใหญ่ · เดสก์ท็อป: เมนูซ้าย + รายการช่อง + ห้อง · โหมดมืดตามระบบ · ติดตั้งเป็นแอป (PWA) ได้ |
 | ติดตั้งเอง | Docker image เดียว · SQLite + ไฟล์เสียง/รูปใน volume `/data` |
 
 ยังไม่รองรับ: เชื่อมวิทยุสื่อสารจริง (LMR / radio gateway) และการสรุปบทสนทนาด้วย AI
+
+> บอท Xiaozhi: เสียงที่พูดในช่องที่มีบอทจะถูกส่งไปประมวลผลที่เซิร์ฟเวอร์ของ Xiaozhi (ภายนอกระบบ) — เพิ่มบอทเฉพาะช่องที่ยอมรับเรื่องนี้ได้ บอทส่วนกลาง (Super admin สร้าง) ใช้ได้ทุกช่อง ส่วนบอทขององค์กรใช้ได้เฉพาะช่องขององค์กรนั้น
 
 ## รันด้วย Docker
 
@@ -69,6 +73,7 @@ docker compose up -d --build
 | `MAX_TALK_SECONDS` | `60` | เวลาพูดสูงสุดต่อครั้ง |
 | `ALLOW_REGISTER` | `true` | `false` = ให้แอดมินสร้างบัญชีให้เท่านั้น |
 | `RETENTION_DAYS` | `0` | ลบข้อความ/เสียง/เส้นทางที่เก่ากว่า N วัน (0 = เก็บตลอด) |
+| `XIAOZHI_OTA_URL` | `https://api.tenclass.net/xiaozhi/ota/` | ที่อยู่ลงทะเบียนอุปกรณ์ของ Xiaozhi (เปลี่ยนเมื่อใช้ xiaozhi server ของตัวเอง) |
 | `PTT_BIND` | `127.0.0.1` | `0.0.0.0` ถ้าต้องการเปิด port ตรงโดยไม่ผ่าน reverse proxy |
 
 ## พัฒนาแบบไม่ใช้ Docker (Node 22+)
@@ -83,7 +88,8 @@ npm install && npm run dev                   # Vite ที่ :5173 (proxy /api 
 backend/server.js      ประกอบ routes + static + retention
 backend/routes/        account (สมัคร/เพื่อน/QR), channels, orgs (คอนโซลองค์กร/คำขอ), safety (GPS/SOS), admin (vault/super admin)
 backend/http.js        middleware และ helper ร่วม
-backend/realtime.js    WebSocket: presence, จองช่องพูด, relay เสียง, ตำแหน่ง
+backend/realtime.js    WebSocket: presence, จองช่องพูด, relay เสียง, ตำแหน่ง, ช่อง Echo
+backend/bots.js        บอท Xiaozhi: ลงทะเบียนอุปกรณ์จำลอง + แปลง PCM⇄Opus + คุยกับ Xiaozhi ผ่าน WebSocket
 backend/access.js      กฎสิทธิ์ superadmin / องค์กร / สาธารณะ + DTO
 backend/db.js          SQLite schema + migration + audit log
 src/lib/store.ts       สถานะ realtime ทั้งแอป + PTT engine + GPS + SOS

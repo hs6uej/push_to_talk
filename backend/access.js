@@ -102,9 +102,25 @@ function joinMode(user, ch, viaInvite) {
 }
 
 // เห็น/คุย 1:1 กับผู้ใช้คนนี้ได้ไหม
+// บอท: ขอบเขตองค์กรเก็บในตาราง bots (ไม่ใช่สมาชิกองค์กรจริง) — undefined = ไม่ใช่บอท, null = บอทส่วนกลาง
+function botOrgId(u) {
+  if (!u || !u.is_bot) return undefined;
+  const b = db.prepare('SELECT org_id FROM bots WHERE user_id = ?').get(u.id);
+  return b ? b.org_id : undefined;
+}
+// บอทนี้เพิ่มเข้าช่องนี้ได้ไหม: บอทส่วนกลางเข้าได้ทุกช่อง, บอทขององค์กรเข้าได้เฉพาะช่ององค์กรนั้น
+function botAllowedIn(u, ch) {
+  const o = botOrgId(u);
+  return o !== undefined && (o === null || o === ch.org_id);
+}
+
 function canSeeUser(viewer, target) {
   if (!target || target.disabled) return false;
   if (viewer.id === target.id || isSuper(viewer)) return true;
+  if (target.is_bot) {
+    const o = botOrgId(target);
+    return o === null || (o !== undefined && o === activeOrgId(viewer));
+  }
   const vo = activeOrgId(viewer);
   if (vo && vo === activeOrgId(target)) return true;
   return hasExternal(viewer) && hasExternal(target);
@@ -127,6 +143,7 @@ const publicUser = (u) => {
     role: u.role,
     status: u.status,
     avatar: avatarUrl(u.avatar),
+    isBot: !!u.is_bot,
     orgId,
     orgName: orgName(orgId),
     orgRole: orgId ? u.org_role : null,
@@ -207,5 +224,5 @@ function canSeeLocation(viewer, target) {
 module.exports = {
   getUser, getChannel, getOrg, membership, memberIds, isSuper, activeOrgId, isOrgAdmin, isOrgStaff, staffScope, isStaff,
   hasExternal, orgActive, canView, canTalk, canManage, historyFrom, canSeeMessage, canPurge, joinMode, canSeeUser, avatarUrl, publicUser, meDto, messageDto,
-  locationDto, teammateIds, canSeeLocation,
+  locationDto, teammateIds, canSeeLocation, botOrgId, botAllowedIn,
 };

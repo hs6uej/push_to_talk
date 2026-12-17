@@ -96,7 +96,7 @@ router.post('/auth/login', (req, res) => {
   if (loginLimited(req.ip)) return res.status(429).json({ error: 'ลองเข้าสู่ระบบบ่อยเกินไป กรุณารอสักครู่' });
   const { username, password } = req.body || {};
   const user = db.prepare('SELECT * FROM users WHERE username = ?').get(String(username || ''));
-  if (!user || !bcrypt.compareSync(String(password || ''), user.password_hash)) {
+  if (!user || user.is_bot || !bcrypt.compareSync(String(password || ''), user.password_hash)) {
     audit(null, 'login-failed', { username: String(username || '').slice(0, 64) }, req.ip, user ? user.org_id : null);
     return res.status(401).json({ error: 'ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง' });
   }
@@ -228,8 +228,9 @@ router.get('/users', H.auth, (req, res) => {
   } else {
     const orgId = A.activeOrgId(me);
     const ids = new Set([...friends, ...A.teammateIds(me.id)]);
-    rows = db.prepare('SELECT * FROM users WHERE disabled = 0 AND (org_id = ? OR id IN (SELECT value FROM json_each(?)))')
-      .all(orgId || -1, JSON.stringify([...ids]));
+    rows = db.prepare(`SELECT * FROM users WHERE disabled = 0 AND (org_id = ? OR id IN (SELECT value FROM json_each(?))
+        OR id IN (SELECT user_id FROM bots WHERE org_id IS NULL OR org_id = ?))`)
+      .all(orgId || -1, JSON.stringify([...ids]), orgId || -1);
   }
   const users = rows.filter((u) => A.canSeeUser(me, u)).map((u) => directoryDto(me, u, online, friends));
   users.sort((a, b) => Number(b.online) - Number(a.online) || a.displayName.localeCompare(b.displayName));

@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Building2Icon, LogOutIcon, QrCodeIcon, Trash2Icon, UserPlusIcon } from 'lucide-react';
-import { api, ChannelDetail, DirectoryUser, MemberRole } from '../lib/api';
+import { BotIcon, Building2Icon, LogOutIcon, QrCodeIcon, Trash2Icon, UserPlusIcon } from 'lucide-react';
+import { api, ChannelDetail, DirectoryUser, MemberRole, User } from '../lib/api';
 import { store, useStore } from '../lib/store';
 import AvatarEditor from './AvatarEditor';
 import { QrShareSheet } from './Qr';
@@ -21,6 +21,8 @@ const ChannelInfo: React.FC<{ channelId: number; onClose: () => void }> = ({ cha
   const [addRole, setAddRole] = useState<MemberRole>('member');
   const [directory, setDirectory] = useState<DirectoryUser[]>([]);
   const [showQr, setShowQr] = useState(false);
+  const [bots, setBots] = useState<User[]>([]); // บอทที่เพิ่มเข้าช่องนี้ได้
+  const [addBot, setAddBot] = useState('');
 
   const load = useCallback(() => {
     api.get<ChannelDetail>(`/api/channels/${channelId}`).then((d) => {
@@ -28,6 +30,7 @@ const ChannelInfo: React.FC<{ channelId: number; onClose: () => void }> = ({ cha
       setName(d.channel.name);
       setDescription(d.channel.description);
     }).catch((e) => store.toast(e.message, 'error'));
+    api.get<{ bots: User[] }>(`/api/channels/${channelId}/bots`).then((r) => setBots(r.bots)).catch(() => {});
   }, [channelId]);
 
   // โหลดใหม่เมื่อรายการช่องเปลี่ยน (สมาชิกเข้า/ออก)
@@ -53,7 +56,7 @@ const ChannelInfo: React.FC<{ channelId: number; onClose: () => void }> = ({ cha
   const isOwner = mine?.memberRole === 'owner' || me?.role === 'superadmin' || detail.isOrgAdmin;
   const elevated = me?.role === 'superadmin' || detail.isOrgAdmin;
   const memberIds = new Set(members.map((m) => m.id));
-  const suggestions = directory.filter((u) => !memberIds.has(u.id) && addName && (u.username + u.displayName).toLowerCase().includes(addName.toLowerCase())).slice(0, 5);
+  const suggestions = directory.filter((u) => !u.isBot && !memberIds.has(u.id) && addName && (u.username + u.displayName).toLowerCase().includes(addName.toLowerCase())).slice(0, 5);
 
   return (
     <Sheet title={isDirect ? 'แชทส่วนตัว' : 'ข้อมูลช่อง'} onClose={onClose}>
@@ -135,6 +138,14 @@ const ChannelInfo: React.FC<{ channelId: number; onClose: () => void }> = ({ cha
                 onChange={(v) => act(() => api.patch(`/api/channels/${channelId}`, { emergency: v }))}
               />
             )}
+            {elevated && (
+              <Toggle
+                label="ช่อง Echo (ทดสอบเสียง)"
+                hint="กดพูดแล้วปล่อย ระบบจะเล่นเสียงที่เพิ่งพูดกลับให้ผู้พูดฟังคนเดียว — ไม่ส่งให้คนอื่นและไม่เก็บประวัติ"
+                checked={channel.echo}
+                onChange={(v) => act(() => api.patch(`/api/channels/${channelId}`, { echo: v }))}
+              />
+            )}
           </div>
         )}
 
@@ -168,23 +179,40 @@ const ChannelInfo: React.FC<{ channelId: number; onClose: () => void }> = ({ cha
               )}
             </div>
           )}
+          {canManage && !isDirect && bots.length > 0 && (
+            <div className="flex gap-2 mb-3">
+              <select value={addBot} onChange={(e) => setAddBot(e.target.value)} className={inputCls} aria-label="เลือกบอท">
+                <option value="">เพิ่มบอทโต้ตอบ (Xiaozhi)...</option>
+                {bots.map((b) => <option key={b.id} value={b.id}>{b.displayName}</option>)}
+              </select>
+              <button
+                className={btnPrimary}
+                disabled={!addBot}
+                aria-label="เพิ่มบอท"
+                onClick={() => act(async () => { await api.post(`/api/channels/${channelId}/members`, { userId: Number(addBot) }); setAddBot(''); }, 'เพิ่มบอทเข้าช่องแล้ว')}
+              >
+                <BotIcon className="w-4 h-4" />
+              </button>
+            </div>
+          )}
           <ul className="divide-y dark:divide-slate-800">
             {members.map((m) => (
               <li key={m.id} className="flex items-center gap-3 py-2">
                 <Avatar clickable name={m.displayName} userId={m.id} src={m.avatar} size="sm" status={online[m.id] ?? null} />
                 <span className="flex-1 min-w-0">
                   <span className="block text-sm font-medium truncate">{m.displayName}{m.id === me?.id && ' (คุณ)'}</span>
-                  <span className="block text-xs text-slate-500">@{m.username}</span>
+                  <span className="block text-xs text-slate-500">{m.isBot ? 'บอทโต้ตอบ (Xiaozhi)' : `@${m.username}`}</span>
                 </span>
+                {m.isBot && <Badge tone="sky">บอท</Badge>}
                 {canManage && !isDirect && m.id !== me?.id && (m.memberRole !== 'owner' || isOwner) ? (
                   <>
-                    <select
+                    {!m.isBot && <select
                       value={m.memberRole}
                       onChange={(e) => act(() => api.patch(`/api/channels/${channelId}/members/${m.id}`, { role: e.target.value }))}
                       className="text-xs rounded border dark:border-slate-700 bg-transparent px-1 py-1"
                     >
                       {(Object.keys(ROLE_LABEL) as MemberRole[]).filter((r) => r !== 'owner' || isOwner).map((r) => <option key={r} value={r}>{ROLE_LABEL[r]}</option>)}
-                    </select>
+                    </select>}
                     <button
                       onClick={() => confirm(`นำ ${m.displayName} ออกจากช่อง?`) && act(() => api.del(`/api/channels/${channelId}/members/${m.id}`))}
                       className="p-1 text-slate-400 hover:text-red-600"
@@ -194,7 +222,7 @@ const ChannelInfo: React.FC<{ channelId: number; onClose: () => void }> = ({ cha
                     </button>
                   </>
                 ) : (
-                  !isDirect && <Badge tone={m.memberRole === 'owner' ? 'green' : m.memberRole === 'listener' ? 'amber' : 'slate'}>{ROLE_LABEL[m.memberRole]}</Badge>
+                  !isDirect && !m.isBot && <Badge tone={m.memberRole === 'owner' ? 'green' : m.memberRole === 'listener' ? 'amber' : 'slate'}>{ROLE_LABEL[m.memberRole]}</Badge>
                 )}
               </li>
             ))}

@@ -25,6 +25,7 @@ export const ACTION_LABEL: Record<string, string> = {
   'org-join-request': 'ขอเข้าองค์กร', 'org-leave': 'ออกจากองค์กร', 'org-update': 'แก้ไของค์กร', 'org-code-reset': 'เปลี่ยนรหัสองค์กร',
   'org-member-add': 'เพิ่มสมาชิกองค์กร', 'org-member-update': 'แก้ไขสมาชิกองค์กร', 'org-member-remove': 'นำออกจากองค์กร',
   'request-approve': 'อนุมัติคำขอ', 'app-settings': 'ตั้งค่าแอป', 'channel-purge': 'ล้างข้อความในช่อง', 'message-bulk-delete': 'ลบหลายข้อความ', 'vault-purge': 'ลบจากคลังข้อความ', 'request-reject': 'ปฏิเสธคำขอ', 'org-admin-update': 'Super admin แก้ไของค์กร', 'org-delete': 'ลบองค์กร',
+  'bot-create': 'สร้างบอท', 'bot-update': 'แก้ไขบอท', 'bot-reset': 'ออกรหัสผูกบอทใหม่', 'bot-delete': 'ลบบอท',
 };
 const ORG_STATUS: Record<Org['status'], [string, 'amber' | 'green' | 'red' | 'slate']> = {
   pending: ['รออนุมัติ', 'amber'], active: ['ใช้งาน', 'green'], suspended: ['ระงับ', 'red'], rejected: ['ไม่อนุมัติ', 'slate'],
